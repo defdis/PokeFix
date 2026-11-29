@@ -7,6 +7,10 @@
 
 <br>
 
+<p align="center">
+  <img src="desktop-app/assets/pokefix-demo.gif" width="880" alt="Pokefix demo: hover an element to see its box model, click to mark it, notes go to your agent — it fixes the code across all three viewports" />
+</p>
+
 Pokefix is a fork of [Responsively App](https://github.com/responsively-org/responsively-app)
 (AGPL-3.0) that adds **annotation tooling for AI coding agents**: Alt+click any element in any
 device preview to mark it, leave a note, and hand the whole list to your agent via MCP — it
@@ -18,7 +22,10 @@ scrolling and input, one-inspector-for-all, one-click full-page screenshots, dev
 ## What the fork adds
 
 - **Annotate mode** — the **Annotate** toolbar button (or `Cmd/Ctrl+Shift+.` in a preview),
-  then **Alt+click** the elements you want fixed. Marks persist across preview reloads.
+  then click (or Alt+click) the elements you want fixed — or flip **pick mode** on with the
+  crosshair button in the annotator bar, no modifier key needed. Marks persist across preview reloads.
+- **Box-model overlay** — in pick mode, hovering an element shows DevTools-style margin/padding
+  bands plus a chip with the element's selector and exact px values.
 - **Annotator bar** (bottom of the window): hide/show marks, copy feedback as Markdown,
   send it to your agent in one click, review / edit / delete individual marks.
   Copy/send format:
@@ -42,7 +49,12 @@ scrolling and input, one-inspector-for-all, one-click full-page screenshots, dev
 
 ## Install
 
-No binary releases yet. Build from source (Node ≥ 24):
+macOS builds (Apple Silicon and Intel) are attached to the [latest release](https://github.com/defdis/PokeFix/releases/latest).
+They are ad-hoc signed, so Gatekeeper will refuse the first launch: either run
+`xattr -dr com.apple.quarantine /Applications/Pokefix.app` once, or go to
+System Settings → Privacy & Security → **Open Anyway**.
+
+Or build from source (Node ≥ 24):
 
 ```bash
 git clone https://github.com/defdis/PokeFix.git
