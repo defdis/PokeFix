@@ -42,12 +42,12 @@ jobs:
       - name: Enable Corepack
         run: corepack enable
 
+      # No `cache: yarn` here on purpose: setup-node probes the global yarn
+      # (1.x) for cache keys and dies against packageManager: yarn@4.
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: yarn
-          cache-dependency-path: ./desktop-app/yarn.lock
 
       - name: yarn install
         run: yarn install --network-timeout 180000
@@ -71,7 +71,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          fail_on_unmatched_files: true
+          # OS legs produce different artifact sets; globs for absent OSes
+          # must not fail the step.
+          fail_on_unmatched_files: false
           # git tag v1.2.3-rc1 → prerelease; v1.2.3 → regular release
           prerelease: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
