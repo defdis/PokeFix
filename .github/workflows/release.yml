@@ -72,6 +72,9 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           fail_on_unmatched_files: true
+          # git tag v1.2.3-rc1 → prerelease; v1.2.3 → regular release
+          prerelease: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
+          generate_release_notes: true
           files: |
             desktop-app/release/build/*.dmg
             desktop-app/release/build/*.zip
