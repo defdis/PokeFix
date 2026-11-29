@@ -39,15 +39,17 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Enable Corepack
-        run: corepack enable
-
-      # No `cache: yarn` here on purpose: setup-node probes the global yarn
-      # (1.x) for cache keys and dies against packageManager: yarn@4.
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
+
+      # No `cache: yarn`: setup-node probes the global yarn (1.x) for cache
+      # keys and dies against packageManager: yarn@4. Corepack must be enabled
+      # AFTER setup-node so the yarn 4 shim lands on the PATH shim dir of the
+      # node that actually runs the build.
+      - name: Enable Corepack
+        run: corepack enable
 
       - name: yarn install
         run: yarn install --network-timeout 180000
