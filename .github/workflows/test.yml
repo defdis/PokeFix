@@ -18,7 +18,10 @@ jobs:
 
     strategy:
       matrix:
-        os: [macos-latest]
+        # macos runners queue/exhaust on this repo (jobs sat unassigned for
+        # the full timeout); Linux is also 10x cheaper in minutes. Electron
+        # e2e runs fine under xvfb.
+        os: [ubuntu-latest]
       fail-fast: false
 
     steps:
@@ -29,8 +32,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: ${{ !env.ACT && 'yarn' || '' }} # Disable cache for nektos/act
-          cache-dependency-path: ./desktop-app/yarn.lock
+
+      # No `cache: yarn`: setup-node probes the global yarn (1.x) and dies
+      # against packageManager: yarn@4. Corepack after setup-node — same fix
+      # as the Release workflow.
+      - name: Enable Corepack
+        run: corepack enable
 
       - name: yarn install
         run: |
@@ -49,9 +56,15 @@ jobs:
         working-directory: ./responsively-mcp
         run: npm test
 
+      - name: Install Linux deps for Electron
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          npx playwright install-deps || true
+
       - name: E2E Tests
         timeout-minutes: 15
-        run: yarn test:e2e
+        run: xvfb-run -a yarn test:e2e
         env:
           CI: true
           E2E_TEST: true
@@ -83,8 +96,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: ${{ !env.ACT && 'yarn' || '' }} # Disable cache for nektos/act
-          cache-dependency-path: ./desktop-app/yarn.lock
+
+      # No `cache: yarn`: setup-node probes the global yarn (1.x) and dies
+      # against packageManager: yarn@4. Corepack after setup-node — same fix
+      # as the Release workflow.
+      - name: Enable Corepack
+        run: corepack enable
 
       - name: yarn install
         run: |

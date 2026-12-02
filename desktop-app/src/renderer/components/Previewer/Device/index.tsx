@@ -1,4 +1,5 @@
-import {PREVIEW_LAYOUTS} from 'common/constants';
+import {IPC_MAIN_CHANNELS, PREVIEW_LAYOUTS} from 'common/constants';
+import {emitAgentChatAttach} from 'renderer/lib/agentChatBus';
 import {Device as IDevice} from 'common/deviceList';
 import {CONTEXT_MENUS} from 'main/webview-context-menu/common';
 import {webViewPubSub} from 'renderer/lib/pubsub';
@@ -17,7 +18,11 @@ import {
   setLayout,
 } from 'renderer/store/features/renderer';
 import type {RootState} from '../../../store';
-import {selectDesignOverlay, type ViewResolution} from '../../../store/features/design-overlay';
+import {
+  selectDesignOverlay,
+  selectDesignOverlayEnabled,
+  type ViewResolution,
+} from '../../../store/features/design-overlay';
 import {
   Coordinates,
   selectRuler,
@@ -102,6 +107,14 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
   // useSelector re-renders every Device on every dispatch.
   const rulerActive = useSelector((state: RootState) => selectRulerEnabled(state)(resolution));
   const ruler = useSelector((state: RootState) => selectRuler(state)(resolution));
+  const designOverlayEnabled = useSelector((state: RootState) =>
+    selectDesignOverlayEnabled(state)(resolution)
+  );
+  // Scroll coordinates are only consumed by the ruler and the design overlay;
+  // re-rendering the whole DeviceFrame per guest scroll frame otherwise.
+  const coordinatesConsumersActive = rulerActive || designOverlayEnabled;
+  const coordinatesConsumersRef = useRef(coordinatesConsumersActive);
+  coordinatesConsumersRef.current = coordinatesConsumersActive;
 
   const [coordinates, setCoordinates] = useState<Coordinates>({
     deltaX: 0,
@@ -111,6 +124,7 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
     innerWidth: width * 2,
     innerHeight: height * 2,
   });
+  const coordinatesRef = useRef(coordinates);
 
   const toggleRuler = useCallback(() => {
     if (!ref.current) {
@@ -132,14 +146,22 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
           resolution,
           rulerState: {
             isRulerEnabled: true,
-            rulerCoordinates: coordinates,
+            rulerCoordinates: coordinatesRef.current,
           },
         })
       );
     }
-  }, [dispatch, ruler, coordinates, resolution]);
+  }, [dispatch, ruler, resolution]);
 
   useKeyboardShortcut(SHORTCUT_CHANNEL.TOGGLE_RULERS, toggleRuler);
+
+  // When a consumer (ruler/overlay) turns on, seed the state with the latest
+  // scroll position so it doesn't lag one scroll frame behind.
+  useEffect(() => {
+    if (coordinatesConsumersActive) {
+      setCoordinates(coordinatesRef.current);
+    }
+  }, [coordinatesConsumersActive]);
 
   const onRotateHandler = (state: boolean) =>
     dispatch(setIndividualRotation({id: device.id, rotated: state}));
@@ -162,14 +184,19 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
     }
     const ipcMessageHandler = (e: Electron.IpcMessageEvent) => {
       if (e.channel === 'pass-scroll-data') {
-        setCoordinates({
+        const next = {
           deltaX: e.args[0].coordinates.x,
           deltaY: e.args[0].coordinates.y,
           scrollX: e.args[0].coordinates.scrollX,
           scrollY: e.args[0].coordinates.scrollY,
           innerHeight: e.args[0].innerHeight,
           innerWidth: e.args[0].innerWidth,
-        });
+        };
+        coordinatesRef.current = next;
+        // No consumer (ruler off, overlay off) -> skip the re-render entirely.
+        if (coordinatesConsumersRef.current) {
+          setCoordinates(next);
+        }
       }
       if (e.channel === 'pass-pinch-data') {
         // Map the guest-viewport focal point into host coordinates: the
@@ -186,8 +213,35 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
       if (e.channel === 'ba-annotate-picking') {
         webViewPubSub.publish('ba-annotate-picking', e.args[0] === true);
       }
+      if (e.channel === 'ba-annotate-pick-mode') {
+        webViewPubSub.publish('ba-annotate-pick-mode', e.args[0] === true);
+      }
       if (e.channel === 'ba-annotate-toggled') {
         webViewPubSub.publish('ba-annotate-toggled', e.args[0] === true);
+      }
+      if (e.channel === 'ba-annotate-region') {
+        const rect = e.args[0] as {x: number; y: number; width: number; height: number} | undefined;
+        const webContentsId = webview.getWebContentsId?.();
+        webViewPubSub.publish('ba-annotate-region-mode', false);
+        if (!rect || typeof webContentsId !== 'number') {
+          return;
+        }
+        window.electron.ipcRenderer
+          .invoke(IPC_MAIN_CHANNELS.CAPTURE_REGION, {webContentsId, rect})
+          .then((raw: unknown) => {
+            const res = raw as {ok?: boolean; dataUrl?: string};
+            if (res?.ok && typeof res.dataUrl === 'string') {
+              const data = res.dataUrl.split(',', 2)[1] ?? '';
+              emitAgentChatAttach([
+                {name: `region-${Date.now()}.png`, mimeType: 'image/png', data},
+              ]);
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
+      if (e.channel === 'ba-annotate-region-mode') {
+        webViewPubSub.publish('ba-annotate-region-mode', e.args[0] === true);
       }
       if (e.channel === 'context-menu-command') {
         const {command, arg} = e.args[0];

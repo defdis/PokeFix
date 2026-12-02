@@ -6,6 +6,7 @@ import {
   McpCaptureTargetsResult,
   McpClearAnnotationsResult,
   McpDeviceInfo,
+  McpHistoryEntry,
   McpNavigateResult,
   McpSetActiveDevicesResult,
   McpSkippedCapture,
@@ -14,6 +15,7 @@ import {captureImage} from '../screenshot';
 import {GetMainWindow, sendBridgeCommand} from './bridge';
 import {clickElement, readPage, typeText} from './interactions';
 import {toolDefs} from './toolDefs';
+import {buildHandoff} from './handoff';
 import {normalizeUrl} from './utils';
 
 const MAX_SCREENSHOT_WIDTH = 1000;
@@ -86,6 +88,46 @@ const captureTarget = async (
 };
 
 export const registerTools = (server: McpServer, getMainWindow: GetMainWindow) => {
+  const handoffHandler = async () => {
+    let appState: McpAppState | null = null;
+    try {
+      appState = await sendBridgeCommand<McpAppState>(getMainWindow, 'get-app-state');
+    } catch (error) {
+      return errorResult(error);
+    }
+    // Both side-channels are best-effort: the tool still answers if one fails.
+    let annotations: McpAnnotationsResult | null = null;
+    let annotationsError: string | undefined;
+    try {
+      annotations = await sendBridgeCommand<McpAnnotationsResult>(getMainWindow, 'get-annotations');
+    } catch (error) {
+      annotationsError = error instanceof Error ? error.message : String(error);
+    }
+    let history: McpHistoryEntry[] | null = null;
+    let historyError: string | undefined;
+    try {
+      history = await sendBridgeCommand<McpHistoryEntry[]>(getMainWindow, 'get-history');
+    } catch (error) {
+      historyError = error instanceof Error ? error.message : String(error);
+    }
+    const {markdown, json} = buildHandoff({
+      appState,
+      annotations,
+      annotationsError,
+      history,
+      historyError,
+      now: new Date().toISOString(),
+    });
+    return {
+      content: [
+        {type: 'text' as const, text: markdown},
+        {type: 'text' as const, text: JSON.stringify(json, null, 2)},
+      ],
+    };
+  };
+  server.registerTool('get_session_handoff', toolDefs.get_session_handoff, handoffHandler);
+  server.registerTool('get_work_status', toolDefs.get_work_status, handoffHandler);
+
   server.registerTool('get_app_state', toolDefs.get_app_state, async () => {
     try {
       const state = await sendBridgeCommand<McpAppState>(getMainWindow, 'get-app-state');
@@ -196,12 +238,36 @@ export const registerTools = (server: McpServer, getMainWindow: GetMainWindow) =
     }
   });
 
-  server.registerTool('get_annotations', toolDefs.get_annotations, async () => {
+  server.registerTool('get_annotations', toolDefs.get_annotations, async ({clear}) => {
     try {
       const result = await sendBridgeCommand<McpAnnotationsResult>(
         getMainWindow,
         'get-annotations'
       );
+      // Consume-on-read: the agent took the marks, so clear them from every
+      // viewport unless the caller explicitly opted out (clear === false).
+      let clearNote = '';
+      if (clear !== false && result.viewports.length > 0) {
+        try {
+          const cleared = await sendBridgeCommand<McpClearAnnotationsResult>(
+            getMainWindow,
+            'clear-annotations'
+          );
+          clearNote =
+            cleared.cleared.length > 0
+              ? `\n\nMarks cleared in: ${cleared.cleared.join(', ')}.`
+              : '\n\nMarks could not be cleared in any viewport.';
+          if (cleared.skipped.length > 0) {
+            clearNote += ` Skipped: ${cleared.skipped
+              .map((s) => `${s.deviceName} (${s.reason})`)
+              .join(', ')}.`;
+          }
+        } catch (error) {
+          clearNote = `\n\nNOTE: could not auto-clear marks: ${
+            error instanceof Error ? error.message : String(error)
+          }`;
+        }
+      }
       if (result.viewports.length === 0) {
         const skippedNote =
           result.skipped.length > 0
@@ -225,7 +291,7 @@ export const registerTools = (server: McpServer, getMainWindow: GetMainWindow) =
           `Skipped viewports: ${result.skipped.map((s) => `${s.deviceName} (${s.reason})`).join('; ')}`
         );
       }
-      return {content: [{type: 'text', text: lines.join('\n')}]};
+      return {content: [{type: 'text', text: lines.join('\n') + clearNote}]};
     } catch (error) {
       return errorResult(error);
     }

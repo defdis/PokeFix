@@ -13,6 +13,7 @@ import {app, BrowserWindow, session, shell, ipcMain, dialog} from 'electron';
 import cli from './cli';
 import {IPC_MAIN_CHANNELS, PROTOCOL} from '../common/constants';
 import MenuBuilder from './menu';
+import {listLocalServers} from './local-servers';
 import {resolveHtmlPath} from './util';
 import {
   getBrowserSyncHost,
@@ -24,6 +25,7 @@ import {
 import store from '../store';
 import {initWebviewContextMenu} from './webview-context-menu/register';
 import {initScreenshotHandlers} from './screenshot';
+import {initRegionCapture} from './region-capture';
 import {initDevtoolsHandlers} from './devtools';
 import {initWebviewStorageManagerHandlers} from './webview-storage-manager';
 import {initNativeFunctionHandlers} from './native-functions';
@@ -37,9 +39,10 @@ import {AppUpdater} from './app-updater';
 import {getSavedWindowState, trackWindowState} from './window-state';
 import electronDebug from 'electron-debug';
 import log, {initCrashHandlers, initLogging} from './logging';
+import {flushStoreWrites} from './store-write-buffer';
 import {injectHostIntoCsp} from './csp';
 import {isOpenableUrl} from './url-validation';
-import {runAgent, cancelAgent, killAgentOnQuit} from './agent-runner';
+import {initAgentChat, killAgentChat} from './acp-chat';
 import {wireWebviewSecurity} from './webview-registry';
 import {getTitleBarOptions} from './titlebar';
 
@@ -114,8 +117,10 @@ const getMainWindow = () => mainWindow;
 initAppMetaHandlers();
 initWebviewContextMenu();
 initScreenshotHandlers();
+initRegionCapture();
 initWebviewStorageManagerHandlers();
 initNativeFunctionHandlers();
+initAgentChat();
 initMcpServer(getMainWindow);
 initHttpBasicAuthHandlers(getMainWindow);
 const webPermissionHandlers = WebPermissionHandlers(getMainWindow);
@@ -148,61 +153,23 @@ const agentEnv = (): AgentEnv => ({
   homeDir: app.getPath('home'),
   platform: process.platform,
   appData: process.env.APPDATA,
+  execPath: process.execPath,
+  bridgePath: path.join(app.getPath('userData'), 'mcp', 'cli.js'),
 });
 
 ipcMain.handle(IPC_MAIN_CHANNELS.MCP_LIST_TOOLS, async () => listAgentTools(agentEnv()));
 
-/**
- * AnnotatorBar "send to agent": spawn a user-configured agent CLI
- * (e.g. `hermes -z {prompt}`, `claude -p {prompt}`, `codex exec {prompt}`)
- * with the annotations as the prompt. Runs without any gateway; the prompt
- * travels as a single argv entry (no shell); output is returned to the bar.
- */
-ipcMain.handle(
-  IPC_MAIN_CHANNELS.BA_AGENT_RUN,
-  async (
-    _event,
-    request: {command: string; cwd?: string; prompt: string}
-  ): Promise<{
-    ok: boolean;
-    exitCode: number | null;
-    signal: NodeJS.Signals | null;
-    output: string;
-    stderrTail: string;
-    error?: string;
-    cancelled?: boolean;
-    durationMs: number;
-    truncated?: boolean;
-  }> => {
-    const command = typeof request?.command === 'string' ? request.command.trim() : '';
-    if (command.length === 0 || command.length > 1024) {
-      return {
-        ok: false,
-        exitCode: null,
-        signal: null,
-        output: '',
-        stderrTail: '',
-        error: 'Agent command is not set (see Annotator settings)',
-        durationMs: 0,
-      };
-    }
-    return runAgent({
-      command,
-      cwd: typeof request.cwd === 'string' ? request.cwd : undefined,
-      prompt: typeof request.prompt === 'string' ? request.prompt : '',
-    });
-  }
-);
-
-ipcMain.handle(IPC_MAIN_CHANNELS.BA_AGENT_CANCEL, async () => ({cancelled: cancelAgent()}));
+/** Folder picker for agent working directories (chat panel, annotator). */
+ipcMain.handle(IPC_MAIN_CHANNELS.BA_LIST_LOCAL_SERVERS, () => listLocalServers());
 
 ipcMain.handle(IPC_MAIN_CHANNELS.BA_PICK_DIRECTORY, async () => {
-  const parent = BrowserWindow.getFocusedWindow() ?? mainWindow ?? undefined;
-  const result = await dialog.showOpenDialog(parent as BrowserWindow, {
+  const result = await dialog.showOpenDialog({
     properties: ['openDirectory', 'createDirectory'],
-    title: 'Select the project folder the agent should work in',
   });
-  return result.canceled ? null : (result.filePaths[0] ?? null);
+  if (result.canceled || result.filePaths.length === 0) {
+    return null;
+  }
+  return result.filePaths[0];
 });
 
 ipcMain.handle(
@@ -331,6 +298,10 @@ const createWindow = async () => {
         ? path.join(__dirname, 'preload.js')
         : path.join(__dirname, '../../.erb/dll/preload.js'),
       webviewTag: true,
+      // Pinned explicitly: the renderer must never get node integration or lose
+      // context isolation, regardless of Electron default drift.
+      contextIsolation: true,
+      nodeIntegration: false,
     },
   });
   if (windowState.isMaximized) {
@@ -376,10 +347,14 @@ const createWindow = async () => {
     }
   });
 
-  mainWindow.on('ready-to-show', async () => {
+  mainWindow.on('ready-to-show', () => {
+    // Never gate first paint on browser-sync (local HTTPS server): if it fails,
+    // the app must still open — live reload is a nice-to-have, not the product.
     if (!isBrowserSyncInitiated) {
-      await initInstance();
       isBrowserSyncInitiated = true;
+      initInstance().catch((error) => {
+        log.warn('[browser-sync] init failed; live reload disabled this session', error);
+      });
     }
 
     if (!mainWindow) {
@@ -467,7 +442,10 @@ app.on('certificate-error', (event, _, url, __, ___, callback) => {
   return callback(store.get('userPreferences.allowInsecureSSLConnections'));
 });
 
-app.on('will-quit', () => killAgentOnQuit());
+app.on('will-quit', () => {
+  flushStoreWrites();
+  killAgentChat();
+});
 
 app
   .whenReady()

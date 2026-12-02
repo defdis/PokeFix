@@ -44,6 +44,7 @@ export const IPC_MAIN_CHANNELS = {
   MCP_COMMAND_RESPONSE: 'mcp-command-response',
   SCREENSHOT: 'screenshot',
   SCREENSHOT_ALL: 'screenshot:All',
+  CAPTURE_REGION: 'capture-region',
   OPEN_DEVTOOLS: 'open-devtools',
   RESIZE_DEVTOOLS: 'resize-devtools',
   CLOSE_DEVTOOLS: 'close-devtools',
@@ -64,9 +65,16 @@ export const IPC_MAIN_CHANNELS = {
   MCP_SET_ENABLED: 'mcp-set-enabled',
   MCP_LIST_TOOLS: 'mcp-list-tools',
   MCP_SET_TOOL: 'mcp-set-tool',
-  BA_AGENT_RUN: 'ba-agent-run',
-  BA_AGENT_CANCEL: 'ba-agent-cancel',
   BA_PICK_DIRECTORY: 'ba-pick-directory',
+  BA_LIST_LOCAL_SERVERS: 'ba-list-local-servers',
+  AGENT_CHAT_AGENTS: 'agent-chat-agents',
+  AGENT_CHAT_SPAWN: 'agent-chat-spawn',
+  AGENT_CHAT_SEND: 'agent-chat-send',
+  AGENT_CHAT_CANCEL: 'agent-chat-cancel',
+  AGENT_CHAT_KILL: 'agent-chat-kill',
+  AGENT_CHAT_PERMISSION: 'agent-chat-permission',
+  AGENT_CHAT_EVENT: 'agent-chat-event',
+  AGENT_CHAT_EXIT: 'agent-chat-exit',
 } as const;
 
 export type Channels = (typeof IPC_MAIN_CHANNELS)[keyof typeof IPC_MAIN_CHANNELS];

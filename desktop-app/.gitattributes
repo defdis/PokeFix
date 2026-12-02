@@ -11,3 +11,7 @@
 *.ttf   binary
 *.woff  binary
 *.woff2 binary
+*.gif    binary
+*.mp4    binary
+*.mov    binary
+*.webm   binary

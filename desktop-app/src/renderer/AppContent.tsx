@@ -17,6 +17,7 @@ import McpBridge from './components/McpBridge';
 import AnnouncementCard from './components/AnnouncementCard';
 import {AboutDialog} from './components/AboutDialog';
 import AnnotatorBar from './components/AnnotatorBar';
+import AgentChat from './components/AgentChat';
 
 /** Present mode only applies while the canvas layout is active. */
 const usePresenting = (): boolean => {
@@ -35,6 +36,7 @@ const Browser = () => {
       </div>
       {presenting ? null : <AnnotatorBar />}
       {presenting ? null : <StatusBar />}
+      {presenting ? null : <AgentChat />}
     </div>
   );
 };

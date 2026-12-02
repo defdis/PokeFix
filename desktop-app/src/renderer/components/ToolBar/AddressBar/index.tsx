@@ -15,6 +15,7 @@ import useKeyboardShortcut, {
 import AuthModal from './AuthModal';
 import SuggestionList from './SuggestionList';
 import Bookmark from './BookmarkButton';
+import LocalServers from '../LocalServers';
 import SitePermissionsDropdown from './SitePermissions';
 import SiteToolsPopover from './SiteToolsPopover';
 import {IconButton} from '../primitives';
@@ -197,7 +198,7 @@ const AddressBar = () => {
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragExit}
         onDrop={handleDrop}
-        className="relative z-10 w-full grow"
+        className="relative z-40 w-full grow"
       >
         <div className="absolute top-full left-2 z-50">
           <SitePermissionsDropdown
@@ -305,6 +306,7 @@ const AddressBar = () => {
             <Icon icon="mdi:home-outline" />
           </IconButton>
           <Bookmark pageTitle={pageTitle} currentAddress={address} />
+          <LocalServers onPick={onEnter} />
         </div>
         <div
           className={`${

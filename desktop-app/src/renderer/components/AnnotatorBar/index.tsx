@@ -1,9 +1,9 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {useDispatch, useSelector} from 'react-redux';
 
-import {IPC_MAIN_CHANNELS} from 'common/constants';
 import {setAnnotatorOpen, selectIsAnnotatorOpen} from 'renderer/store/features/annotator';
 import {webViewPubSub} from 'renderer/lib/pubsub';
+import {emitAgentChatSend} from 'renderer/lib/agentChatBus';
 
 interface BarConfig {
   cssClasses: boolean;
@@ -17,21 +17,21 @@ const DEFAULT_CONFIG: BarConfig = {
   cssClasses: true,
   fullText: true,
   computedStyles: false,
-  clearAfterCopy: false,
+  clearAfterCopy: true,
   clearAfterSend: true,
 };
 
 const CONFIG_STORAGE_KEY = 'baAnnotatorBarConfig';
+const POS_STORAGE_KEY = 'baAnnotatorBarPos';
 
-const AGENT_COMMAND_KEY = 'baAgentCommand';
-const AGENT_CWD_KEY = 'baAgentCwd';
-const DEFAULT_AGENT_COMMAND = 'hermes -z {prompt}';
-const AGENT_PRESETS: Array<{label: string; command: string}> = [
-  {label: 'Hermes', command: 'hermes -z {prompt}'},
-  {label: 'Claude Code', command: 'claude -p {prompt}'},
-  {label: 'Codex', command: 'codex exec {prompt}'},
-  {label: 'Gemini', command: 'gemini -p {prompt}'},
-];
+const loadBarPos = (): {x: number; y: number} | null => {
+  try {
+    const raw = window.localStorage.getItem(POS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as {x: number; y: number}) : null;
+  } catch {
+    return null;
+  }
+};
 
 interface BarEntry {
   index: number;
@@ -79,6 +79,12 @@ const GLYPH_PATHS: Record<string, React.ReactNode> = {
   ),
   check: <path d="M4 12.5 9.5 18 20 6.5" />,
   pencil: <path d="M4 20l.9-3.6L16.2 5.1a2 2 0 0 1 2.8 0l-.1-.1a2 2 0 0 1 0 2.8L7.6 19.1 4 20Z" />,
+  undo: (
+    <>
+      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+      <path d="M3 3v5h5" />
+    </>
+  ),
   trash: (
     <>
       <path d="M3 6h18" />
@@ -101,7 +107,23 @@ const GLYPH_PATHS: Record<string, React.ReactNode> = {
     </>
   ),
   x: <path d="M5 5l14 14M19 5L5 19" />,
+  crosshair: (
+    <>
+      <circle cx="12" cy="12" r="6.5" />
+      <circle cx="12" cy="12" r="1" fill="currentColor" stroke="none" />
+      <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" />
+    </>
+  ),
+  grip: (
+    <>
+      {[6, 12, 18].flatMap((cy) => [
+        <circle key={`a${cy}`} cx="9" cy={cy} r="1.5" fill="currentColor" stroke="none" />,
+        <circle key={`b${cy}`} cx="15" cy={cy} r="1.5" fill="currentColor" stroke="none" />,
+      ])}
+    </>
+  ),
   send: <path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z" />,
+  region: <rect x="3.5" y="6" width="17" height="12" rx="1.5" strokeDasharray="3.4 2.6" />,
   spinner: (
     <g className="origin-center animate-spin">
       <circle cx="12" cy="12" r="9" opacity="0.25" />
@@ -151,27 +173,18 @@ const AnnotatorBar = () => {
   const [hidden, setHidden] = useState(false);
   const [copied, setCopied] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [pickMode, setPickMode] = useState(false);
+  const [barPos, setBarPos] = useState<{x: number; y: number} | null>(loadBarPos);
+  const [dragging, setDragging] = useState(false);
+  const dragOffsetRef = useRef<{dx: number; dy: number} | null>(null);
+  const barPosSavedRef = useRef(barPos);
+  barPosSavedRef.current = barPos;
+  const [regionMode, setRegionMode] = useState(false);
   const [entries, setEntries] = useState<BarEntry[]>([]);
+  const barRef = useRef<HTMLDivElement | null>(null);
   const [editingIndex, setEditingIndex] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
-  const [agentStatus, setAgentStatus] = useState<'idle' | 'running' | 'ok' | 'fail'>('idle');
-  const sendStatusTimer = useRef<number | null>(null);
-  const agentTimer = useRef<number | null>(null);
-  const [agentElapsed, setAgentElapsed] = useState(0);
-  const [agentResult, setAgentResult] = useState<{
-    ok: boolean;
-    output: string;
-    error?: string;
-    durationMs: number;
-    cancelled?: boolean;
-    exitCode: number | null;
-    truncated?: boolean;
-  } | null>(null);
-  const [showAgentResult, setShowAgentResult] = useState(false);
-  const [agentCommand, setAgentCommand] = useState(
-    () => window.localStorage.getItem(AGENT_COMMAND_KEY) ?? DEFAULT_AGENT_COMMAND
-  );
-  const [agentCwd, setAgentCwd] = useState(() => window.localStorage.getItem(AGENT_CWD_KEY) ?? '');
+  const [canRestore, setCanRestore] = useState(false);
   const [showTour, setShowTour] = useState(
     () => window.localStorage.getItem('baAnnotatorOnboardingDismissed') == null
   );
@@ -196,17 +209,228 @@ const AnnotatorBar = () => {
 
   useEffect(() => {
     if (!isOpen) {
-      setPicking(false);
+      setEntries([]);
       return undefined;
     }
-    const handler = (pickingNow: boolean) => {
-      setPicking(pickingNow);
+    let disposed = false;
+    // Per-webview probe cache: skip the expensive fetch+map when nothing
+    // relevant changed. The guest computes a rolling hash of the marks, so
+    // the IPC payload while idle is ~60 bytes instead of the full list.
+    const probeCache = new Map<string, {key: string; entries: BarEntry[]}>();
+    let canRestoreAny = false;
+    const collect = async () => {
+      if (document.hidden) {
+        return;
+      }
+      canRestoreAny = false;
+      const collected = await Promise.all(
+        listWebviews().map(async (webview, position) => {
+          try {
+            // Phase 1 (cheap): re-arm mode, re-apply config, return a signature.
+            const probeUnknown = await webview.executeJavaScript(
+              `(() => {
+                if (window.baAnnotatorSetEnabled) { window.baAnnotatorSetEnabled(true); }
+                if (window.baAnnotationApi) {
+                  window.baAnnotationApi.configure(${JSON.stringify(configRef.current)});
+                  window.baAnnotationApi.setHidden(${hiddenRef.current ? 'true' : 'false'});
+                  const items = window.baAnnotationApi.get();
+                  let h = 5381;
+                  const s = JSON.stringify(items);
+                  for (let i = 0; i < s.length; i += 1) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+                  return {
+                    sig: (h >>> 0).toString(16) + ':' + s.length,
+                    url: window.location.href,
+                    canRestore:
+                      typeof window.baAnnotationApi.canRestore === 'function'
+                        ? !!window.baAnnotationApi.canRestore()
+                        : false,
+                  };
+                }
+                return {sig: '0:0', url: '', canRestore: false};
+              })()`,
+              false
+            );
+            const probe = probeUnknown as {sig?: string; url?: string; canRestore?: boolean} | null;
+            const sig = probe?.sig ?? '0:0';
+            canRestoreAny = canRestoreAny || Boolean(probe?.canRestore);
+            const webviewId = String(webview.getWebContentsId?.() ?? position);
+            const deviceName = (() => {
+              try {
+                return (
+                  webview.getAttribute('data-device-name') ||
+                  webview.getTitle() ||
+                  `Preview ${position + 1}`
+                );
+              } catch (error) {
+                return `Preview ${position + 1}`;
+              }
+            })();
+            // offsetWidth/offsetHeight = CSS pixels of the webview element.
+            const viewport = `${webview.offsetWidth}x${webview.offsetHeight}`;
+            const cacheKey = `${probe?.url ?? ''}|${viewport}|${sig}|${deviceName}`;
+            const cached = probeCache.get(webviewId);
+            if (cached && cached.key === cacheKey) {
+              return cached.entries;
+            }
+            // Phase 2 (only on change): fetch the full list.
+            const itemsUnknown = await webview.executeJavaScript(
+              'window.baAnnotationApi ? window.baAnnotationApi.get() : []',
+              false
+            );
+            const items: unknown = itemsUnknown;
+            if (!Array.isArray(items)) {
+              return [];
+            }
+            const entries = (items as BarEntry[]).map((item) => ({
+              ...item,
+              device: deviceName,
+              url: probe?.url ?? '',
+              viewport,
+              webviewId,
+            }));
+            probeCache.set(webviewId, {key: cacheKey, entries});
+            return entries;
+          } catch (error) {
+            return [];
+          }
+        })
+      );
+      if (!disposed) {
+        const flat = collected.flat();
+        setEntries((current) => {
+          if (current.length === flat.length) {
+            let same = true;
+            for (let i = 0; i < flat.length; i += 1) {
+              const a = current[i];
+              const b = flat[i];
+              if (
+                a === b ||
+                (a.device === b.device &&
+                  a.url === b.url &&
+                  a.index === b.index &&
+                  a.feedback === b.feedback &&
+                  a.selector === b.selector &&
+                  a.text === b.text &&
+                  a.viewport === b.viewport)
+              ) {
+                continue;
+              }
+              same = false;
+              break;
+            }
+            if (same) {
+              return current;
+            }
+          }
+          return flat;
+        });
+        setCanRestore((prev) => (prev === canRestoreAny ? prev : canRestoreAny));
+      }
     };
-    webViewPubSub.subscribe('ba-annotate-picking', handler);
+    const timer = setInterval(collect, 1500);
+    collect();
     return () => {
-      webViewPubSub.unsubscribe('ba-annotate-picking', handler);
+      disposed = true;
+      clearInterval(timer);
     };
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setPicking(false);
+      setPickMode(false);
+      setRegionMode(false);
+      return undefined;
+    }
+    const pickingHandler = (pickingNow: boolean) => {
+      setPicking(pickingNow);
+    };
+    const pickModeHandler = (mode: boolean) => {
+      setPickMode(mode === true);
+    };
+    const regionModeHandler = (mode: boolean) => {
+      setRegionMode(mode === true);
+    };
+    webViewPubSub.subscribe('ba-annotate-picking', pickingHandler);
+    webViewPubSub.subscribe('ba-annotate-pick-mode', pickModeHandler);
+    webViewPubSub.subscribe('ba-annotate-region-mode', regionModeHandler);
+    return () => {
+      webViewPubSub.unsubscribe('ba-annotate-picking', pickingHandler);
+      webViewPubSub.unsubscribe('ba-annotate-pick-mode', pickModeHandler);
+      webViewPubSub.unsubscribe('ba-annotate-region-mode', regionModeHandler);
+    };
+  }, [isOpen]);
+
+  // Escape exits pick mode even when the host window has focus.
+  useEffect(() => {
+    if (!pickMode) {
+      return undefined;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPickMode(false);
+        listWebviews().forEach((webview) => {
+          webview
+            .executeJavaScript(
+              'window.baAnnotatorSetPickMode && window.baAnnotatorSetPickMode(false)',
+              false
+            )
+            .catch(() => undefined);
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pickMode]);
+
+  const toggleRegionMode = () => {
+    const next = !regionMode;
+    setRegionMode(next);
+    if (next) {
+      // Mutually exclusive with pick mode
+      setPickMode(false);
+      listWebviews().forEach((webview) => {
+        webview
+          .executeJavaScript(
+            'window.baAnnotatorSetPickMode && window.baAnnotatorSetPickMode(false)',
+            false
+          )
+          .catch(() => undefined);
+      });
+    }
+    listWebviews().forEach((webview) => {
+      webview
+        .executeJavaScript(
+          `window.baAnnotatorSetRegionMode && window.baAnnotatorSetRegionMode(${next ? 'true' : 'false'})`,
+          false
+        )
+        .catch(() => undefined);
+    });
+  };
+
+  const togglePickMode = () => {
+    const next = !pickMode;
+    setPickMode(next);
+    if (next) {
+      setRegionMode(false);
+      listWebviews().forEach((webview) => {
+        webview
+          .executeJavaScript(
+            'window.baAnnotatorSetRegionMode && window.baAnnotatorSetRegionMode(false)',
+            false
+          )
+          .catch(() => undefined);
+      });
+    }
+    listWebviews().forEach((webview) => {
+      webview
+        .executeJavaScript(
+          `window.baAnnotatorSetPickMode && window.baAnnotatorSetPickMode(${next ? 'true' : 'false'})`,
+          false
+        )
+        .catch(() => undefined);
+    });
+  };
 
   useEffect(() => {
     // In-guest toggles (Cmd/Ctrl+Shift+. or the guest badge) → mirror into the
@@ -226,25 +450,36 @@ const AnnotatorBar = () => {
       return undefined;
     }
     let disposed = false;
+    let canRestoreAny = false;
     const collect = async () => {
+      canRestoreAny = false;
       const collected = await Promise.all(
         listWebviews().map(async (webview, position) => {
           try {
             // One round trip per preview: re-arm the mode (the guest resets it
             // on reload), re-apply config/hidden (idempotent in the guest),
             // then read the marks.
-            const items: unknown = await webview.executeJavaScript(
+            const polled: unknown = await webview.executeJavaScript(
               `(() => {
                 if (window.baAnnotatorSetEnabled) { window.baAnnotatorSetEnabled(true); }
                 if (window.baAnnotationApi) {
                   window.baAnnotationApi.configure(${JSON.stringify(configRef.current)});
                   window.baAnnotationApi.setHidden(${hiddenRef.current ? 'true' : 'false'});
-                  return window.baAnnotationApi.get();
+                  return {
+                    items: window.baAnnotationApi.get(),
+                    canRestore:
+                      typeof window.baAnnotationApi.canRestore === 'function'
+                        ? window.baAnnotationApi.canRestore()
+                        : false,
+                  };
                 }
-                return [];
+                return {items: [], canRestore: false};
               })()`,
               false
             );
+            const pack = polled as {items?: unknown; canRestore?: boolean} | null;
+            const items: unknown = pack && Array.isArray(pack.items) ? pack.items : [];
+            canRestoreAny = canRestoreAny || Boolean(pack?.canRestore);
             if (!Array.isArray(items)) {
               return [];
             }
@@ -283,6 +518,7 @@ const AnnotatorBar = () => {
         setEntries((current) =>
           JSON.stringify(current) === JSON.stringify(flat) ? current : flat
         );
+        setCanRestore((prev) => (prev === canRestoreAny ? prev : canRestoreAny));
       }
     };
     const timer = setInterval(collect, 1500);
@@ -292,6 +528,57 @@ const AnnotatorBar = () => {
       clearInterval(timer);
     };
   }, [isOpen]);
+
+  const onBarPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    // Drag starts anywhere on the pill except actual controls.
+    if ((event.target as HTMLElement).closest('button,select,input,textarea,a')) {
+      return;
+    }
+    const bar = barRef.current;
+    if (!bar) {
+      return;
+    }
+    const rect = bar.getBoundingClientRect();
+    dragOffsetRef.current = {dx: event.clientX - rect.left, dy: event.clientY - rect.top};
+    setDragging(true);
+    event.preventDefault();
+  };
+  const onDragMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragOffsetRef.current;
+    if (!d) {
+      return;
+    }
+    const width = barRef.current?.offsetWidth ?? 320;
+    const height = barRef.current?.offsetHeight ?? 48;
+    const x = Math.min(Math.max(event.clientX - d.dx, -width + 80), window.innerWidth - 60);
+    const y = Math.min(
+      Math.max(event.clientY - d.dy, 0),
+      window.innerHeight - Math.min(height, 40)
+    );
+    setBarPos({x, y});
+  };
+  const onDragEnd = () => {
+    if (!dragOffsetRef.current) {
+      return;
+    }
+    dragOffsetRef.current = null;
+    setDragging(false);
+    try {
+      if (barPosSavedRef.current) {
+        window.localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(barPosSavedRef.current));
+      }
+    } catch {
+      /* storage unavailable — position stays in memory */
+    }
+  };
+  const resetBarPos = () => {
+    setBarPos(null);
+    try {
+      window.localStorage.removeItem(POS_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  };
 
   const totalCount = useMemo(() => entries.length, [entries]);
 
@@ -422,120 +709,17 @@ const AnnotatorBar = () => {
     ].join('\n');
   };
 
-  const runAgent = async () => {
-    if (entries.length === 0 || agentStatus === 'running') {
+  const sendToAgent = () => {
+    if (entries.length === 0) {
       return;
     }
-    setAgentStatus('running');
-    setAgentElapsed(0);
-    const startedAt = Date.now();
-    if (agentTimer.current !== null) {
-      window.clearInterval(agentTimer.current);
-    }
-    agentTimer.current = window.setInterval(
-      () => setAgentElapsed(Math.max(1, Math.floor((Date.now() - startedAt) / 1000))),
-      250
-    );
-    try {
-      const result = await window.electron.ipcRenderer.invoke<
-        {command: string; cwd?: string; prompt: string},
-        {
-          ok: boolean;
-          exitCode: number | null;
-          signal: string | null;
-          output: string;
-          stderrTail: string;
-          error?: string;
-          cancelled?: boolean;
-          durationMs: number;
-          truncated?: boolean;
-        }
-      >(IPC_MAIN_CHANNELS.BA_AGENT_RUN, {
-        command: agentCommand,
-        cwd: agentCwd.trim().length > 0 ? agentCwd.trim() : undefined,
-        prompt: buildAgentPrompt(),
-      });
-      const combined = result.output.trim();
-      setAgentResult({
-        ok: result.ok,
-        output: combined || result.stderrTail || '(no output)',
-        error: result.error,
-        durationMs: result.durationMs,
-        cancelled: result.cancelled,
-        exitCode: result.exitCode,
-        truncated: result.truncated,
-      });
-      setShowAgentResult(true);
-      setAgentStatus(result.ok ? 'ok' : 'fail');
-      if (result.ok && configRef.current.clearAfterSend) {
-        clearAll();
-      }
-    } catch (error) {
-      setAgentResult({
-        ok: false,
-        output: '',
-        error: String(error),
-        durationMs: Date.now() - startedAt,
-        exitCode: null,
-      });
-      setShowAgentResult(true);
-      setAgentStatus('fail');
-    } finally {
-      if (agentTimer.current !== null) {
-        window.clearInterval(agentTimer.current);
-        agentTimer.current = null;
-      }
-      if (sendStatusTimer.current !== null) {
-        window.clearTimeout(sendStatusTimer.current);
-      }
-      sendStatusTimer.current = window.setTimeout(() => setAgentStatus('idle'), 2500);
+    // The plane now hands the batch to the ACP chat panel (same warm agent,
+    // same project folder) instead of spawning a one-off CLI subprocess.
+    emitAgentChatSend(buildAgentPrompt());
+    if (configRef.current.clearAfterSend) {
+      clearAll();
     }
   };
-
-  const cancelAgent = () => {
-    window.electron.ipcRenderer.invoke(IPC_MAIN_CHANNELS.BA_AGENT_CANCEL).catch(() => undefined);
-  };
-
-  const pickProjectFolder = async () => {
-    try {
-      const picked = await window.electron.ipcRenderer.invoke<Record<string, never>, string | null>(
-        IPC_MAIN_CHANNELS.BA_PICK_DIRECTORY,
-        {}
-      );
-      if (picked) {
-        setAgentCwd(picked);
-        window.localStorage.setItem(AGENT_CWD_KEY, picked);
-      }
-    } catch {
-      // picker unavailable — user can still type the path
-    }
-  };
-
-  // Don't fire setState after unmount.
-  useEffect(
-    () => () => {
-      if (sendStatusTimer.current !== null) {
-        window.clearTimeout(sendStatusTimer.current);
-      }
-      if (agentTimer.current !== null) {
-        window.clearInterval(agentTimer.current);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    if (!showAgentResult) {
-      return undefined;
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setShowAgentResult(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [showAgentResult]);
 
   const copyMarkdown = async () => {
     const text = buildMarkdown();
@@ -552,6 +736,24 @@ const AnnotatorBar = () => {
   };
 
   const turnOff = () => {
+    setPickMode(false);
+    setRegionMode(false);
+    listWebviews().forEach((webview) => {
+      webview
+        .executeJavaScript(
+          'window.baAnnotatorSetRegionMode && window.baAnnotatorSetRegionMode(false)',
+          false
+        )
+        .catch(() => undefined);
+    });
+    listWebviews().forEach((webview) => {
+      webview
+        .executeJavaScript(
+          'window.baAnnotatorSetPickMode && window.baAnnotatorSetPickMode(false)',
+          false
+        )
+        .catch(() => undefined);
+    });
     listWebviews().forEach((webview) => {
       webview
         .executeJavaScript(
@@ -568,16 +770,33 @@ const AnnotatorBar = () => {
   }
 
   return (
-    <div className="pointer-events-none relative z-50 pt-1 pb-2">
-      {picking && (
+    <div
+      className={`pointer-events-none z-50 ${barPos ? 'fixed' : 'relative pt-1 pb-2'}`}
+      style={barPos ? {left: barPos.x, top: barPos.y, width: 'max-content'} : undefined}
+    >
+      {dragging && (
+        <div
+          className="pointer-events-auto fixed inset-0 z-[60] cursor-grabbing"
+          style={{touchAction: 'none'}}
+          onPointerMove={onDragMove}
+          onPointerUp={onDragEnd}
+          onPointerCancel={onDragEnd}
+        />
+      )}
+      {(picking || pickMode || regionMode) && (
         <div className="pointer-events-none mx-auto mb-1.5 flex w-fit items-center gap-1.5 rounded-full bg-blue-500/95 px-3 py-1 text-[11px] font-semibold text-white shadow-lg">
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-          Picking element — click to mark
+          {regionMode
+            ? 'Region mode — drag a rectangle · Esc to exit'
+            : pickMode
+              ? 'Pick mode — click an element · Esc to exit'
+              : 'Picking element — click to mark'}
         </div>
       )}
       {showTour && (
         <div className="pointer-events-auto relative mx-auto mb-1.5 w-fit rounded-full bg-[#111a31]/95 px-4 py-1.5 text-[11px] text-slate-300 shadow-lg ring-1 ring-white/10">
-          Hold <kbd className="font-semibold text-white">Option</kbd> + click an element to mark it.
+          Click the <kbd className="font-semibold text-white">◎</kbd> pick button (or hold{' '}
+          <kbd className="font-semibold text-white">Option</kbd>), then click an element to mark it.
           Pokefix hands the list to your agent — configure it in{' '}
           <button
             type="button"
@@ -605,11 +824,54 @@ const AnnotatorBar = () => {
         </div>
       )}
       <div
-        className={`pointer-events-auto mx-auto w-fit max-w-[92%] rounded-full bg-[#111a31]/95 px-4 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.55)] ${
-          picking ? 'ring-2 ring-blue-400/80' : 'ring-1 ring-white/10'
-        }`}
+        ref={barRef}
+        onPointerDown={onBarPointerDown}
+        onDoubleClick={resetBarPos}
+        title="Потяни за пустой край/ручку, чтобы переместить; двойной клик — вернуть вниз по центру"
+        className={`pointer-events-auto w-fit max-w-[92vw] touch-none rounded-full bg-[#111a31]/95 px-4 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.55)] select-none ${
+          barPos ? '' : 'mx-auto'
+        } ${
+          picking || pickMode || regionMode ? 'ring-2 ring-blue-400/80' : 'ring-1 ring-white/10'
+        } ${dragging ? 'cursor-grabbing' : ''}`}
       >
         <div className="flex items-center gap-3 text-slate-200">
+          <span
+            className="flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-slate-500"
+            aria-hidden="true"
+          >
+            <BarGlyph name="grip" fontSize={14} />
+          </span>
+          <button
+            type="button"
+            title={pickMode ? 'Exit pick mode (Esc)' : 'Pick element to mark — no need to hold Alt'}
+            aria-label={pickMode ? 'Exit pick mode' : 'Pick element to mark'}
+            aria-pressed={pickMode}
+            onClick={togglePickMode}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              pickMode
+                ? 'bg-blue-500/25 text-blue-300 ring-1 ring-blue-400/70'
+                : 'text-slate-100 hover:bg-white/10'
+            }`}
+          >
+            <BarGlyph name="crosshair" fontSize={19} />
+          </button>
+          <button
+            type="button"
+            title={
+              regionMode ? 'Exit region select (Esc)' : 'Select area — capture as image to chat'
+            }
+            aria-label={regionMode ? 'Exit region select' : 'Select area to attach'}
+            aria-pressed={regionMode}
+            onClick={toggleRegionMode}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              regionMode
+                ? 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/70'
+                : 'text-slate-100 hover:bg-white/10'
+            }`}
+          >
+            <BarGlyph name="region" fontSize={19} />
+          </button>
+          <span className="-mx-1.5 h-5 w-px bg-white/15" aria-hidden="true" />
           <button
             type="button"
             title={hidden ? 'Show annotations' : 'Hide annotations'}
@@ -638,43 +900,14 @@ const AnnotatorBar = () => {
           </button>
           <button
             type="button"
-            title={
-              agentStatus === 'running'
-                ? `Agent is working… ${agentElapsed}s (✕ to cancel)`
-                : agentStatus === 'fail'
-                  ? 'Agent run failed — see the result window'
-                  : 'Send annotations to the agent (runs the configured CLI)'
-            }
-            aria-label="Send annotations to the agent"
-            onClick={runAgent}
-            disabled={agentStatus === 'running' || entries.length === 0}
-            className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-white/10 disabled:cursor-wait"
+            title="Отправить аннотации агенту в чат"
+            aria-label="Отправить аннотации агенту в чат"
+            onClick={sendToAgent}
+            disabled={entries.length === 0}
+            className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-white/10 disabled:opacity-40"
           >
-            <BarGlyph
-              name={agentStatus === 'running' ? 'spinner' : 'send'}
-              fontSize={19}
-              className={
-                agentStatus === 'ok'
-                  ? 'text-emerald-400'
-                  : agentStatus === 'fail'
-                    ? 'text-red-400'
-                    : agentStatus === 'running'
-                      ? 'text-sky-300'
-                      : ''
-              }
-            />
+            <BarGlyph name="send" fontSize={19} />
           </button>
-          {agentStatus === 'running' && (
-            <button
-              type="button"
-              title="Cancel agent run"
-              aria-label="Cancel agent run"
-              onClick={cancelAgent}
-              className="flex h-8 w-8 items-center justify-center rounded-full text-slate-400 hover:bg-white/10 hover:text-red-300"
-            >
-              <BarGlyph name="x" fontSize={16} />
-            </button>
-          )}
           <button
             type="button"
             title="Clear annotations"
@@ -683,6 +916,30 @@ const AnnotatorBar = () => {
             className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-white/10"
           >
             <BarGlyph name="trash" fontSize={19} />
+          </button>
+          <button
+            type="button"
+            title={
+              canRestore
+                ? 'Вернуть метки, забранные агентом / очищенные'
+                : 'Откат меток появится после того, как метки заберут/очистят'
+            }
+            aria-label="Вернуть метки, забранные агентом"
+            disabled={!canRestore}
+            onClick={() => {
+              listWebviews().forEach((webview) => {
+                webview
+                  .executeJavaScript(
+                    'window.baAnnotationApi && window.baAnnotationApi.restore && window.baAnnotationApi.restore()',
+                    false
+                  )
+                  .catch(() => undefined);
+              });
+              setCanRestore(false);
+            }}
+            className="flex h-8 w-8 items-center justify-center rounded-full text-amber-300 hover:bg-white/10 disabled:cursor-default disabled:text-slate-600 disabled:hover:bg-transparent"
+          >
+            <BarGlyph name="undo" fontSize={18} />
           </button>
           <button
             type="button"
@@ -763,7 +1020,7 @@ const AnnotatorBar = () => {
             />
           </div>
           <div className="flex items-center justify-between py-1.5">
-            <span className="text-xs text-slate-200">Clear after agent run</span>
+            <span className="text-xs text-slate-200">Clear after sending to agent</span>
             <input
               type="checkbox"
               checked={config.clearAfterSend}
@@ -773,157 +1030,11 @@ const AnnotatorBar = () => {
           <p className="mt-3 mb-2 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
             Agent
           </p>
-          <label className="mb-1 block text-[10px] text-slate-500" htmlFor="ba-agent-command">
-            Command
-          </label>
-          <input
-            id="ba-agent-command"
-            value={agentCommand}
-            onChange={(event) => {
-              setAgentCommand(event.target.value);
-              window.localStorage.setItem(AGENT_COMMAND_KEY, event.target.value);
-            }}
-            placeholder={DEFAULT_AGENT_COMMAND}
-            spellCheck={false}
-            className="w-full rounded-md border border-white/15 bg-[#0b1220]/80 px-2 py-1.5 font-mono text-[11px] text-slate-100"
-          />
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
-            {AGENT_PRESETS.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => {
-                  setAgentCommand(preset.command);
-                  window.localStorage.setItem(AGENT_COMMAND_KEY, preset.command);
-                }}
-                className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] text-slate-300 hover:border-emerald-400/50 hover:text-emerald-300"
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-          <label className="mt-2 mb-1 block text-[10px] text-slate-500" htmlFor="ba-agent-cwd">
-            Project folder
-          </label>
-          <div className="flex gap-1.5">
-            <input
-              id="ba-agent-cwd"
-              value={agentCwd}
-              onChange={(event) => {
-                setAgentCwd(event.target.value);
-                window.localStorage.setItem(AGENT_CWD_KEY, event.target.value);
-              }}
-              placeholder="~/path/to/project (default: home)"
-              spellCheck={false}
-              className="min-w-0 flex-1 rounded-md border border-white/15 bg-[#0b1220]/80 px-2 py-1.5 font-mono text-[11px] text-slate-100"
-            />
-            <button
-              type="button"
-              onClick={pickProjectFolder}
-              title="Choose folder…"
-              aria-label="Choose project folder"
-              className="flex w-8 shrink-0 items-center justify-center rounded-md border border-white/15 text-slate-300 hover:bg-white/5"
-            >
-              <BarGlyph name="folder" fontSize={15} />
-            </button>
-          </div>
-          <p className="mt-1.5 text-[10px] leading-snug text-slate-500">
-            The plane runs this CLI with the annotations as the prompt — no gateway or webhook
-            needed. <code className="text-slate-400">{'{prompt}'}</code> is replaced by the
-            annotation payload (appended at the end if omitted). Leave the folder empty to use your
-            home directory.
+          <p className="text-[10px] leading-snug text-slate-500">
+            Агент живёт в чате (кнопка справа внизу). Папка проекта выбирается там же; самолётик
+            отправляет метки в чат одним сообщением. Агент вычитывает их через MCP
+            (get_annotations), они не пишутся в промпт дважды.
           </p>
-        </div>
-      )}
-      {showAgentResult && agentResult && (
-        <div className="pointer-events-auto fixed inset-0 z-[70] flex items-center justify-center p-4">
-          <button
-            type="button"
-            aria-label="Close agent response"
-            tabIndex={-1}
-            className="absolute inset-0 cursor-default bg-black/60"
-            onClick={() => setShowAgentResult(false)}
-          />
-          <div
-            className="relative flex max-h-[76vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-[#111a31] shadow-[0_20px_60px_rgba(0,0,0,0.6)] ring-1 ring-white/10"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Agent response"
-          >
-            <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-2.5">
-              <div className="flex min-w-0 items-center gap-2">
-                <span
-                  className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                    agentResult.ok
-                      ? 'bg-emerald-400'
-                      : agentResult.cancelled
-                        ? 'bg-amber-400'
-                        : 'bg-red-400'
-                  }`}
-                />
-                <p className="truncate text-sm font-semibold text-slate-100">
-                  {agentResult.ok
-                    ? 'Agent finished'
-                    : agentResult.cancelled
-                      ? 'Agent cancelled'
-                      : 'Agent failed'}
-                </p>
-                {agentResult.durationMs > 0 && (
-                  <span className="text-[10px] text-slate-500">
-                    {(agentResult.durationMs / 1000).toFixed(1)}s
-                  </span>
-                )}
-                {typeof agentResult.exitCode === 'number' && !agentResult.ok && (
-                  <span className="text-[10px] text-slate-500">exit {agentResult.exitCode}</span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowAgentResult(false)}
-                aria-label="Close"
-                className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-slate-100"
-              >
-                <BarGlyph name="x" fontSize={15} />
-              </button>
-            </div>
-            <pre className="min-h-[120px] flex-1 overflow-auto px-4 py-3 font-sans text-[12px] leading-relaxed whitespace-pre-wrap text-slate-100">
-              {agentResult.output}
-            </pre>
-            {agentResult.error && (
-              <pre className="max-h-28 overflow-auto border-t border-red-500/20 bg-red-950/20 px-4 py-2 font-mono text-[11px] leading-snug whitespace-pre-wrap text-red-300">
-                {agentResult.error}
-              </pre>
-            )}
-            {agentResult.truncated && (
-              <p className="border-t border-white/5 px-4 py-1.5 text-[10px] text-amber-300/80">
-                Output was truncated — only the end is shown.
-              </p>
-            )}
-            <div className="flex items-center justify-end gap-2 border-t border-white/10 px-4 py-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const text = agentResult.error
-                    ? `${agentResult.output}
-
---- error ---
-${agentResult.error}`
-                    : agentResult.output;
-                  navigator.clipboard.writeText(text).catch(() => undefined);
-                }}
-                className="rounded-md border border-white/15 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/5"
-              >
-                Copy
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowAgentResult(false)}
-                className="rounded-md bg-emerald-500/90 px-3 py-1.5 text-xs font-semibold text-emerald-950 hover:bg-emerald-400"
-              >
-                Close
-              </button>
-            </div>
-          </div>
         </div>
       )}
       {expanded && (

@@ -44,13 +44,30 @@ const requestFlush = () => {
   }
 };
 
+const isLocalHostname = (hostname: string): boolean => {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '[::1]' ||
+    h === '::1' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.test') ||
+    h.endsWith('.lvh.me')
+  );
+};
+
 const documentBodyInit = () => {
-  // Browser Sync
-  const bsPort = ipcRenderer.sendSync(IPC_MAIN_CHANNELS.GET_BROWSER_SYNC_PORT);
-  const bsScript = window.document.createElement('script');
-  bsScript.src = `https://localhost:${bsPort}/browser-sync/browser-sync-client.js?v=2.27.10`;
-  bsScript.async = true;
-  window.document.body.appendChild(bsScript);
+  // Browser Sync: only for local pages — a remote production site gains nothing
+  // from the client and the request is pure noise (and breaks under CSP).
+  if (isLocalHostname(window.location.hostname)) {
+    const bsPort = ipcRenderer.sendSync(IPC_MAIN_CHANNELS.GET_BROWSER_SYNC_PORT);
+    const bsScript = window.document.createElement('script');
+    bsScript.src = `https://localhost:${bsPort}/browser-sync/browser-sync-client.js?v=2.27.10`;
+    bsScript.async = true;
+    window.document.body.appendChild(bsScript);
+  }
 
   // Context Menu
   window.addEventListener('contextmenu', (e) => {
@@ -196,6 +213,9 @@ interface BaAnnotationApi {
   active: () => boolean;
   get: () => BaAnnotationItem[];
   clear: () => void;
+  /** Re-insert the marks from the last clear (undo of an agent hand-off). Returns how many were restored. */
+  restore: () => number;
+  canRestore: () => boolean;
   remove: (index: number) => void;
   configure: (partial: Partial<BaAnnotatorConfig>) => void;
   setHidden: (hidden: boolean) => void;
@@ -213,6 +233,8 @@ interface BaAnnotationState {
   config: BaAnnotatorConfig;
   /** Marks hidden via the AnnotatorBar eye toggle (runtime, not persisted UI). */
   hidden: boolean;
+  /** Snapshot of the last clear, so a mis-sent batch can be restored. */
+  clearedItems: BaAnnotationItem[];
 }
 
 interface BaAnnotatorConfig {
@@ -231,10 +253,27 @@ const DEFAULT_CONFIG: BaAnnotatorConfig = {
   fullText: true,
   computedStyles: false,
   // Opt-in: copying marks should not wipe them unless the user asked for it.
-  clearAfterCopy: false,
+  clearAfterCopy: true,
 };
 
+// Fast path for pages where annotations were never used: the mousemove
+// handler must not pay for sessionStorage + JSON.parse on every event.
+// Invalidated by baWriteState, so it is always coherent with real writes.
+let baStateKnownAbsent = false;
+const baBottomState = (): BaAnnotationState => ({
+  active: false,
+  items: [],
+  config: {...DEFAULT_CONFIG},
+  hidden: false,
+  clearedItems: [],
+});
+
 const baReadState = (): BaAnnotationState => {
+  if (baStateKnownAbsent) {
+    const live = (window as unknown as Record<string, unknown>)[BA_WINDOW_KEY] as
+      BaAnnotationState | undefined;
+    if (!live) return baBottomState();
+  }
   const merged = (state: BaAnnotationState): BaAnnotationState => {
     // Older persisted payloads miss the config keys; hidden stays runtime-only
     // so that after a reload marks always start visible.
@@ -243,18 +282,23 @@ const baReadState = (): BaAnnotationState => {
       items: [],
       config: {...DEFAULT_CONFIG},
       hidden: false,
+      clearedItems: [],
     };
     return {
       ...fallback,
       ...state,
       config: {...DEFAULT_CONFIG, ...(state.config ?? {})},
       hidden: state.active ? state.hidden : false,
+      clearedItems: Array.isArray(state.clearedItems) ? state.clearedItems : [],
     };
   };
   const existing = (window as unknown as Record<string, unknown>)[BA_WINDOW_KEY] as
     BaAnnotationState | undefined;
   if (existing && Array.isArray(existing.items)) {
     return merged(existing);
+  }
+  if (baStateKnownAbsent) {
+    return baBottomState();
   }
   // Survive page reloads within the same webview session.
   try {
@@ -263,20 +307,23 @@ const baReadState = (): BaAnnotationState => {
     ) as BaAnnotationState | null;
     if (persisted && Array.isArray(persisted.items)) {
       persisted.active = false;
+      baStateKnownAbsent = false;
       return merged(persisted);
     }
   } catch {
     // sessionStorage unavailable (sandboxed page) — memory-only mode.
   }
-  return {active: false, items: [], config: {...DEFAULT_CONFIG}, hidden: false};
+  baStateKnownAbsent = true;
+  return baBottomState();
 };
 
 const baWriteState = (state: BaAnnotationState) => {
+  baStateKnownAbsent = false;
   (window as unknown as Record<string, unknown>)[BA_WINDOW_KEY] = state;
   try {
     window.sessionStorage.setItem(
       BA_WINDOW_KEY,
-      JSON.stringify({active: false, items: state.items})
+      JSON.stringify({active: false, items: state.items, clearedItems: state.clearedItems})
     );
   } catch {
     // Memory-only mode.
@@ -297,7 +344,7 @@ const baShowToggleBadge = (state: BaAnnotationState) => {
       'color:#ffd166;font:600 12px/1.4 -apple-system,"Segoe UI",Roboto,sans-serif;' +
       'padding:6px 12px;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.45);' +
       'cursor:pointer;user-select:none;letter-spacing:.4px;';
-    badge.textContent = 'ANNOTATE ON — Alt+click';
+    baSyncBadgeText();
     badge.addEventListener('click', () => baToggleMode());
     document.documentElement.appendChild(badge);
   }
@@ -306,6 +353,11 @@ const baShowToggleBadge = (state: BaAnnotationState) => {
 const baToggleMode = () => {
   const state = baReadState();
   state.active = !state.active;
+  if (!state.active && baPickMode) {
+    baPickMode = false;
+    baHideHover();
+    ipcRenderer.sendToHost('ba-annotate-pick-mode', false);
+  }
   baWriteState(state);
   // Let the host bar mirror the in-guest toggle so it doesn't fight it.
   ipcRenderer.sendToHost('ba-annotate-toggled', state.active);
@@ -330,6 +382,11 @@ const baSetEnabled = (enabled: boolean): boolean => {
     return state.active;
   }
   state.active = enabled;
+  if (!enabled && baPickMode) {
+    baPickMode = false;
+    baHideHover();
+    ipcRenderer.sendToHost('ba-annotate-pick-mode', false);
+  }
   baWriteState(state);
   if (state.active) {
     baShowToggleBadge(state);
@@ -349,15 +406,102 @@ const baHidePopover = () => {
 };
 
 // ---------- DevTools-style hover highlight + picking signal ----------
-// While annotate mode is on and Alt is held, the element under the cursor is
-//outlined like a DevTools inspection; the host bar shows a picking hint.
+// While annotate mode is on (Alt held, or pick mode toggled from the host
+// bar), the element under the cursor is outlined like a DevTools inspection;
+// the host bar shows a picking hint.
 const baHoverElement = document.createElement('div');
 baHoverElement.id = 'ba-annotator-hover';
 baHoverElement.style.cssText =
   'position:absolute;display:none;z-index:2147483645;border-radius:2px;' +
   'background:rgba(79,140,255,.22);border:2px solid #4f8cff;pointer-events:none;';
+// DevTools-style box-model bands: orange = margin, green = padding.
+const baMakeBand = (id: string, color: string): HTMLDivElement => {
+  const el = document.createElement('div');
+  el.id = id;
+  el.style.cssText = `position:absolute;display:none;z-index:2147483644;pointer-events:none;background:${color};`;
+  return el;
+};
+const baHoverMargin = baMakeBand('ba-annotator-hover-margin', 'rgba(246,178,107,.45)');
+const baHoverPadding = baMakeBand('ba-annotator-hover-padding', 'rgba(147,196,125,.5)');
+const baHoverLabel = document.createElement('div');
+baHoverLabel.id = 'ba-annotator-hover-label';
+baHoverLabel.style.cssText =
+  'position:absolute;display:none;z-index:2147483646;pointer-events:none;' +
+  'background:rgba(17,17,22,.92);color:#e8e8ea;font:11px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;' +
+  'padding:4px 8px;border-radius:6px;box-shadow:0 1px 4px rgba(0,0,0,.4);max-width:440px;';
+const baClipBand = (
+  outer: {x: number; y: number; w: number; h: number},
+  inner: {x: number; y: number; w: number; h: number}
+): string =>
+  `polygon(evenodd, ` +
+  `0px 0px, ${outer.w}px 0px, ${outer.w}px ${outer.h}px, 0px ${outer.h}px, 0px 0px, ` +
+  `${inner.x}px ${inner.y}px, ${inner.x + inner.w}px ${inner.y}px, ${inner.x + inner.w}px ${inner.y + inner.h}px, ${inner.x}px ${inner.y + inner.h}px, ${inner.x}px ${inner.y}px)`;
+// px helpers for box-model math
+const baPx = (value: string): number => {
+  const n = parseFloat(value);
+  return Number.isFinite(n) ? n : 0;
+};
+// CSS-shorthand compression with explicit units, e.g. "10px 20px".
+const baFmtBox = (values: number[]): string => {
+  const rounded = values.map((v) => {
+    const abs = Math.abs(v) < 0.5 ? 0 : Math.round(v * 10) / 10;
+    return Number.isInteger(abs) ? String(abs) : abs.toFixed(1);
+  });
+  const [t, r, b, l] = rounded;
+  const px = (v: string) => `${v}px`;
+  if (t === r && r === b && b === l) return px(t);
+  if (t === b && r === l) return `${px(t)} ${px(r)}`;
+  if (r === l) return `${px(t)} ${px(r)} ${px(b)}`;
+  return `${px(t)} ${px(r)} ${px(b)} ${px(l)}`;
+};
+const baEscapeHtml = (value: string): string =>
+  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+// Compact-but-readable selector for the hover chip: tag#id.upto3-classes, grapheme-capped.
+const baSelectorFor = (el: Element): string => {
+  let sel = el.tagName.toLowerCase();
+  if (el.id) {
+    sel += `#${el.id.length > 32 ? el.id.slice(0, 32) + '…' : el.id}`;
+  }
+  const classes = Array.from(el.classList).filter(
+    (c) => c.length > 0 && c.length <= 28 && !c.startsWith('ba-')
+  );
+  const shown = classes.slice(0, 3);
+  if (shown.length > 0) {
+    sel += `.${shown.join('.')}`;
+  }
+  if (classes.length > shown.length) {
+    sel += '…';
+  }
+  return sel.length > 76 ? `${sel.slice(0, 75)}…` : sel;
+};
 
 let baPicking = false;
+/**
+ * Toggleable "pick mode" driven by the host bar's crosshair button. When on,
+ * plain clicks mark elements (no need to hold Alt); Escape or the button
+ * turns it off. Alt-hold keeps working exactly as before.
+ */
+let baPickMode = false;
+const baSyncBadgeText = () => {
+  const badge = document.getElementById('ba-annotator-badge');
+  if (badge) {
+    badge.textContent = baPickMode ? 'ANNOTATE ON — click to mark' : 'ANNOTATE ON — Alt+click';
+  }
+};
+const baSetPickMode = (enabled: boolean) => {
+  const next = Boolean(enabled);
+  if (baPickMode === next) {
+    return;
+  }
+  baPickMode = next;
+  if (!baPickMode) {
+    baHideHover();
+  }
+  baSyncBadgeText();
+  // Tell the host bar so its button/hint stay in sync (Escape inside the
+  // guest, toggles from another webview, annotator off, …).
+  ipcRenderer.sendToHost('ba-annotate-pick-mode', baPickMode);
+};
 const baSetPicking = (picking: boolean) => {
   if (baPicking === picking) {
     return;
@@ -366,21 +510,126 @@ const baSetPicking = (picking: boolean) => {
   ipcRenderer.sendToHost('ba-annotate-picking', picking);
 };
 
+// ────────── Region capture: drag-select → host grabs the frame ──────────
+// The annotator bar toggles this with window.baAnnotatorSetRegionMode. The
+// overlay is a plain fixed div (not part of the page DOM semantics) that
+// swallows pointer events; on mouseup the host (webContents.capturePage)
+// screenshots the viewport rect. The selection never reaches the page.
+let baRegionMode = false;
+let baRegionOverlay: HTMLDivElement | null = null;
+let baRegionBox: HTMLDivElement | null = null;
+let baRegionStart: {x: number; y: number} | null = null;
+
+const baRegionEnsureEls = (): void => {
+  if (baRegionOverlay) {
+    return;
+  }
+  const overlay = document.createElement('div');
+  overlay.id = 'ba-region-overlay';
+  overlay.style.cssText =
+    'position:fixed;inset:0;z-index:2147483647;cursor:crosshair;background:rgba(8,12,24,0.12);';
+  const box = document.createElement('div');
+  box.id = 'ba-region-box';
+  box.style.cssText =
+    'position:fixed;display:none;z-index:2147483647;border:2px solid #38bdf8;' +
+    'background:rgba(56,189,248,0.18);pointer-events:none;';
+  const drawBox = (a: {x: number; y: number}, b: {x: number; y: number}) => {
+    const x = Math.min(a.x, b.x);
+    const y = Math.min(a.y, b.y);
+    box.style.left = `${x}px`;
+    box.style.top = `${y}px`;
+    box.style.width = `${Math.abs(a.x - b.x)}px`;
+    box.style.height = `${Math.abs(a.y - b.y)}px`;
+    box.style.display = 'block';
+  };
+  overlay.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    baRegionStart = {x: event.clientX, y: event.clientY};
+    drawBox(baRegionStart, baRegionStart);
+  });
+  overlay.addEventListener('mousemove', (event) => {
+    if (baRegionStart) {
+      drawBox(baRegionStart, {x: event.clientX, y: event.clientY});
+    }
+  });
+  overlay.addEventListener('mouseup', (event) => {
+    if (!baRegionStart) {
+      return;
+    }
+    const start = baRegionStart;
+    baRegionStart = null;
+    const rect = {
+      x: Math.min(start.x, event.clientX),
+      y: Math.min(start.y, event.clientY),
+      width: Math.abs(event.clientX - start.x),
+      height: Math.abs(event.clientY - start.y),
+    };
+    const bigEnough = rect.width >= 8 && rect.height >= 8;
+    baSetRegionMode(false);
+    if (bigEnough) {
+      ipcRenderer.sendToHost('ba-annotate-region', rect);
+    }
+  });
+  overlay.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    baSetRegionMode(false);
+  });
+  document.documentElement.appendChild(overlay);
+  document.documentElement.appendChild(box);
+  baRegionOverlay = overlay;
+  baRegionBox = box;
+};
+
+const baSetRegionMode = (enabled: boolean): boolean => {
+  const next = Boolean(enabled);
+  if (baRegionMode === next) {
+    return baRegionMode;
+  }
+  baRegionMode = next;
+  if (baRegionMode) {
+    // Mutually exclusive with pick mode.
+    baSetPickMode(false);
+    baHideHover();
+    baRegionEnsureEls();
+    if (baRegionOverlay) {
+      baRegionOverlay.style.display = 'block';
+    }
+  } else {
+    if (baRegionOverlay) {
+      baRegionOverlay.style.display = 'none';
+    }
+    if (baRegionBox) {
+      baRegionBox.style.display = 'none';
+    }
+    baRegionStart = null;
+  }
+  ipcRenderer.sendToHost('ba-annotate-region-mode', baRegionMode);
+  return baRegionMode;
+};
+
+const baAnnotatorSetRegionMode = baSetRegionMode;
+
 const baIsOwnElement = (target: EventTarget | null): boolean =>
   target instanceof Element &&
-  target.closest('#ba-annotator-popover, #ba-annotator-badge, #ba-annotator-hover') !== null;
+  target.closest(
+    '#ba-annotator-popover, #ba-annotator-badge, #ba-annotator-hover, #ba-annotator-hover-margin, #ba-annotator-hover-padding, #ba-annotator-hover-label'
+  ) !== null;
 
 const baAltHeld = (event: MouseEvent | KeyboardEvent): boolean =>
   event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey;
 
 const baHideHover = () => {
   baHoverElement.style.display = 'none';
+  baHoverMargin.style.display = 'none';
+  baHoverPadding.style.display = 'none';
+  baHoverLabel.style.display = 'none';
 };
 
 const baHoverMove = (event: MouseEvent) => {
   const state = baReadState();
   const target = event.target instanceof Element ? event.target : null;
-  if (!state.active || !baAltHeld(event) || !target || baIsOwnElement(target)) {
+  if (!state.active || (!baPickMode && !baAltHeld(event)) || !target || baIsOwnElement(target)) {
     baHideHover();
     baSetPicking(false);
     return;
@@ -393,6 +642,80 @@ const baHoverMove = (event: MouseEvent) => {
   style.top = `${rect.top + window.scrollY}px`;
   style.width = `${rect.width}px`;
   style.height = `${rect.height}px`;
+
+  // Box-model bands: margin outside the border box, padding between border
+  // and content box. Same math DevTools shows, minus the sidebar.
+  const cs = window.getComputedStyle(target);
+  const mt = baPx(cs.marginTop),
+    mr = baPx(cs.marginRight),
+    mb = baPx(cs.marginBottom),
+    ml = baPx(cs.marginLeft);
+  const bt = baPx(cs.borderTopWidth),
+    br = baPx(cs.borderRightWidth),
+    bb = baPx(cs.borderBottomWidth),
+    bl = baPx(cs.borderLeftWidth);
+  const pt = baPx(cs.paddingTop),
+    pr = baPx(cs.paddingRight),
+    pb = baPx(cs.paddingBottom),
+    pl = baPx(cs.paddingLeft);
+  const sx = window.scrollX;
+  const sy = window.scrollY;
+
+  const mLeft = rect.left - ml + sx;
+  const mTop = rect.top - mt + sy;
+  const mWidth = rect.width + ml + mr;
+  const mHeight = rect.height + mt + mb;
+  if (mWidth > 0 && mHeight > 0 && (mt !== 0 || mr !== 0 || mb !== 0 || ml !== 0)) {
+    baHoverMargin.style.display = 'block';
+    baHoverMargin.style.left = `${mLeft}px`;
+    baHoverMargin.style.top = `${mTop}px`;
+    baHoverMargin.style.width = `${mWidth}px`;
+    baHoverMargin.style.height = `${mHeight}px`;
+    baHoverMargin.style.clipPath = baClipBand(
+      {x: 0, y: 0, w: mWidth, h: mHeight},
+      {x: ml, y: mt, w: rect.width, h: rect.height}
+    );
+  } else {
+    baHoverMargin.style.display = 'none';
+  }
+
+  const contentW = rect.width - bl - br - pl - pr;
+  const contentH = rect.height - bt - bb - pt - pb;
+  if (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    (pt !== 0 || pr !== 0 || pb !== 0 || pl !== 0) &&
+    contentW >= 0 &&
+    contentH >= 0
+  ) {
+    baHoverPadding.style.display = 'block';
+    baHoverPadding.style.left = `${rect.left + sx}px`;
+    baHoverPadding.style.top = `${rect.top + sy}px`;
+    baHoverPadding.style.width = `${rect.width}px`;
+    baHoverPadding.style.height = `${rect.height}px`;
+    baHoverPadding.style.clipPath = baClipBand(
+      {x: 0, y: 0, w: rect.width, h: rect.height},
+      {x: bl + pl, y: bt + pt, w: contentW, h: contentH}
+    );
+  } else {
+    baHoverPadding.style.display = 'none';
+  }
+
+  // Chip: line 1 = selector (escaped), line 2 = box-model metrics.
+  baHoverLabel.innerHTML =
+    `<div style="color:#a8b4ff;max-width:424px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${baEscapeHtml(baSelectorFor(target))}</div>` +
+    `<div style="white-space:nowrap"><span style="color:#f6b26b">&#9632;</span> margin ${baFmtBox([mt, mr, mb, ml])}` +
+    `<span style="opacity:.4"> · </span>` +
+    `<span style="color:#93c47d">&#9632;</span> padding ${baFmtBox([pt, pr, pb, pl])}</div>`;
+  baHoverLabel.style.display = 'block';
+  const labelHeight = baHoverLabel.offsetHeight;
+  const labelWidth = baHoverLabel.offsetWidth;
+  const gap = 6;
+  const aboveTop = mTop - gap - labelHeight;
+  const labelTop = aboveTop >= window.scrollY + 4 ? aboveTop : rect.bottom + sy + gap;
+  const maxLeft = window.scrollX + window.innerWidth - labelWidth - 4;
+  baHoverLabel.style.left = `${Math.max(window.scrollX + 4, Math.min(mLeft, Math.max(maxLeft, window.scrollX + 4)))}px`;
+  baHoverLabel.style.top = `${labelTop}px`;
 };
 
 const baHoverLeaveWindow = () => {
@@ -664,6 +987,12 @@ const baShowPopover = (element: Element, rect: DOMRect, nextIndex: number) => {
 };
 
 const baAnnotateClick = (event: MouseEvent) => {
+  if (baRegionMode) {
+    // Region-select overlay owns the pointer right now.
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   const state = baReadState();
   if (!state.active) {
     return;
@@ -675,10 +1004,11 @@ const baAnnotateClick = (event: MouseEvent) => {
   if (target.closest('#ba-annotator-popover, #ba-annotator-badge')) {
     return;
   }
-  // Only Alt+click marks an element (user's explicit requirement): a plain
-  // click must keep its native page behavior (navigation, links) and just
-  // close a lingering popover.
-  if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+  // Alt+click marks an element; pick mode (host bar crosshair) makes every
+  // click mark instead. Outside those, a click keeps its native behavior.
+  const pickRequested =
+    baPickMode || (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey);
+  if (pickRequested) {
     event.preventDefault();
     event.stopPropagation();
     const nextIndex = state.items.length + 1;
@@ -695,10 +1025,29 @@ const baAnnotatorInit = () => {
     get: () => baReadState().items,
     clear: () => {
       const state = baReadState();
+      if (state.items.length > 0) {
+        // Keep a restorable snapshot: clear is usually the agent picking the
+        // batch up; a mis-sent batch must be undoable.
+        state.clearedItems = state.items.map((item) => ({...item}));
+      }
       state.items = [];
       baWriteState(state);
       baDrawMarks(state);
     },
+    restore: () => {
+      const state = baReadState();
+      const backup = state.clearedItems ?? [];
+      if (backup.length === 0) {
+        return 0;
+      }
+      const base = state.items.length;
+      state.items = [...state.items, ...backup.map((item, i) => ({...item, index: base + i + 1}))];
+      state.clearedItems = [];
+      baWriteState(state);
+      baDrawMarks(state);
+      return backup.length;
+    },
+    canRestore: () => (baReadState().clearedItems ?? []).length > 0,
     remove: (index: number) => {
       const state = baReadState();
       state.items = state.items.filter((item) => item.index !== index);
@@ -748,13 +1097,22 @@ const baAnnotatorInit = () => {
   contextBridge.exposeInMainWorld('baAnnotationApi', api);
   contextBridge.exposeInMainWorld('baAnnotatorSetEnabled', baSetEnabled);
   contextBridge.exposeInMainWorld('baAnnotatorToggle', baToggleMode);
+  contextBridge.exposeInMainWorld('baAnnotatorSetPickMode', baSetPickMode);
+  contextBridge.exposeInMainWorld('baAnnotatorSetRegionMode', baAnnotatorSetRegionMode);
+  contextBridge.exposeInMainWorld('baAnnotatorGetPickMode', () => baPickMode);
+  // A fresh preload (page reload/navigation) resets pick mode — tell the host.
+  ipcRenderer.sendToHost('ba-annotate-pick-mode', baPickMode);
+  ipcRenderer.sendToHost('ba-annotate-region-mode', baRegionMode);
 
   window.addEventListener('click', (event) => baAnnotateClick(event as MouseEvent), true);
   // Preload runs at document_start, where documentElement is still null —
   // append synchronously only when it exists, otherwise after DOMContentLoaded
   // (a null-documentElement throw killed init before the mousemove wiring).
   const attachHoverElement = () => {
+    document.documentElement.appendChild(baHoverMargin);
+    document.documentElement.appendChild(baHoverPadding);
     document.documentElement.appendChild(baHoverElement);
+    document.documentElement.appendChild(baHoverLabel);
   };
   if (document.documentElement != null) {
     attachHoverElement();
@@ -771,6 +1129,13 @@ const baAnnotatorInit = () => {
       return;
     }
     if (event.key === 'Escape') {
+      if (baRegionMode) {
+        baSetRegionMode(false);
+        return;
+      }
+      if (baPickMode) {
+        baSetPickMode(false);
+      }
       baHidePopover();
     }
     if (event.key === 'Alt' && baReadState().active) {
