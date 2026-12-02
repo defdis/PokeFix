@@ -1,4 +1,5 @@
-import {PREVIEW_LAYOUTS} from 'common/constants';
+import {IPC_MAIN_CHANNELS, PREVIEW_LAYOUTS} from 'common/constants';
+import {emitAgentChatAttach} from 'renderer/lib/agentChatBus';
 import {Device as IDevice} from 'common/deviceList';
 import {CONTEXT_MENUS} from 'main/webview-context-menu/common';
 import {webViewPubSub} from 'renderer/lib/pubsub';
@@ -217,6 +218,30 @@ const Device = ({isPrimary, device, setIndividualDevice}: Props) => {
       }
       if (e.channel === 'ba-annotate-toggled') {
         webViewPubSub.publish('ba-annotate-toggled', e.args[0] === true);
+      }
+      if (e.channel === 'ba-annotate-region') {
+        const rect = e.args[0] as {x: number; y: number; width: number; height: number} | undefined;
+        const webContentsId = webview.getWebContentsId?.();
+        webViewPubSub.publish('ba-annotate-region-mode', false);
+        if (!rect || typeof webContentsId !== 'number') {
+          return;
+        }
+        window.electron.ipcRenderer
+          .invoke(IPC_MAIN_CHANNELS.CAPTURE_REGION, {webContentsId, rect})
+          .then((raw: unknown) => {
+            const res = raw as {ok?: boolean; dataUrl?: string};
+            if (res?.ok && typeof res.dataUrl === 'string') {
+              const data = res.dataUrl.split(',', 2)[1] ?? '';
+              emitAgentChatAttach([
+                {name: `region-${Date.now()}.png`, mimeType: 'image/png', data},
+              ]);
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
+      if (e.channel === 'ba-annotate-region-mode') {
+        webViewPubSub.publish('ba-annotate-region-mode', e.args[0] === true);
       }
       if (e.channel === 'context-menu-command') {
         const {command, arg} = e.args[0];

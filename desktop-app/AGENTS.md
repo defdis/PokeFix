@@ -18,6 +18,8 @@ Electron-десктоп-приложение Responsively 2.0.0-beta.0. Multi-vi
 - get_session_handoff (+ алиас get_work_status) — read-only снимок для старта сессии агента: URL/заголовок/layout/zoom, активные девайсы, непотреблённые метки (без consume), последние 10 страниц; markdown + JSON.
 - Manifest генерится `yarn build:mcp` → `release/app/dist/mcp/manifest.json` (12 тулзов с форком)
 - stdio-мост копируется в `<userData>/mcp/cli.js` при каждом старте (все ОС) — агенты ссылаются на этот стабильный путь; при отсутствии моста (dev) конфиги откатываются на `npx -y @responsively/mcp`
+- Drag&drop панелей: окно чата и бар аннотатора перетаскиваются за «шапку»/тело (pointer capture через полноэкранный shield; webview иначе съедает события); позиция — в localStorage (`baChatPos`, `baAnnotatorBarPos`), двойной клик по шапке/бару сбрасывает в место по умолчанию
+- Агент-чат: вложения — кнопка скрепки (до 8 файлов, ≤20 МБ) и регионные скриншоты из аннотатора (режим «рамка», drag-select → PNG base64); рендерер → IPC `AGENT_CHAT_SEND {attachments}` → `acp-chat.ts` строит блоки промпта: image/* → `image` (base64), мелкий текст (<256КБ) → embedded `resource`, остальное → tmp-файл + `resource_link` (file://, агент читает сам). Изображения в истории не хранятся (только имена в user-пузыре)
 - Агенты: 11 one-click (Claude Desktop/Code, Codex, Cursor, VS Code, Windsurf, Cline, Gemini CLI, OpenCode, Continue, Hermes). Hermes/Continue — YAML с маркер-комментариями `# >>> pokefix-mcp >>>` (не трогаем чужие ключи); opencode — flat `mcp` map + `environment`; Cline/Gemini/Windsurf/Cursor — `mcpServers`+env; VS Code — ключ `servers`
 - НЕ возвращать npx-based конфиги: апстримный @responsively/mcp ищет приложение по путям ResponsivelyApp и не найдёт Pokefix
 
@@ -31,7 +33,7 @@ Electron-десктоп-приложение Responsively 2.0.0-beta.0. Multi-vi
 - `get_annotations` = consume-on-read (см. выше); AnnotatorBar умеет вернуть метки кнопкой ↩ после ошибочной отправки
 - `src/main/mcp/` — MCP-сервер: `toolDefs.ts` (чистые zod-схемы, БЕЗ electron-импортов — шарятся с npm-пакетом), `tools.ts` (реализация), `bridge.ts` (IPC main→renderer), `index.ts` (HTTP на 12720), `agent-config.ts` (one-click конфиги 11 агентов; пишет `<userData>/mcp/cli.js` + `ELECTRON_RUN_AS_NODE=1`, не npm)
 - `src/renderer/components/McpBridge/` — исполняет MCP-команды в webviews
-- `src/main/screenshot/` — скриншоты кадров (использовать для аннотаций, не изобретать своё)
+- `src/main/screenshot/` — скриншоты кадров (использовать для аннотаций, не изобретать своё); регионные снимки — `src/main/region-capture.ts` (`CAPTURE_REGION` IPC, `webContents.capturePage(rect)`, rect в CSS px относительно viewport гостя; регистрация в `main.ts`)
 - `src/renderer/components/ToolBar/McpPanel/` — UI-панель MCP (toggle, copy-config)
 - Masonry-раскладка: JS pack (`Previewer/masonry.ts`, shortest-column, unit-tested) по измеренной ширине сцены; CSS multicol выпилен — кадры шире колонки обрезались. Ширина колонки = max framed (с бехелем) сумма ≤ доступной ширины, иначе колонка схлопывается
 - Focus-режим: единственный переключатель устройств — `FocusDeviceBadge` (плавающая пилюля вверху сцены: тип-иконка, имя, mono-размеры, точки, ‹ ›, выход ✕); старый таб-стрип удалён. Высотная цепочка Previewer обязана держать `min-h-0`/`flex-1` — webview негативно клипуется DOM `overflow` (нативный слой) и иначе перекрывает нижний статус-бар

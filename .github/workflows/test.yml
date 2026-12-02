@@ -29,8 +29,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: ${{ !env.ACT && 'yarn' || '' }} # Disable cache for nektos/act
-          cache-dependency-path: ./desktop-app/yarn.lock
+
+      # No `cache: yarn`: setup-node probes the global yarn (1.x) and dies
+      # against packageManager: yarn@4. Corepack after setup-node — same fix
+      # as the Release workflow.
+      - name: Enable Corepack
+        run: corepack enable
 
       - name: yarn install
         run: |
@@ -83,8 +87,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: ${{ !env.ACT && 'yarn' || '' }} # Disable cache for nektos/act
-          cache-dependency-path: ./desktop-app/yarn.lock
+
+      # No `cache: yarn`: setup-node probes the global yarn (1.x) and dies
+      # against packageManager: yarn@4. Corepack after setup-node — same fix
+      # as the Release workflow.
+      - name: Enable Corepack
+        run: corepack enable
 
       - name: yarn install
         run: |

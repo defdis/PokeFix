@@ -17,11 +17,21 @@ const DEFAULT_CONFIG: BarConfig = {
   cssClasses: true,
   fullText: true,
   computedStyles: false,
-  clearAfterCopy: false,
+  clearAfterCopy: true,
   clearAfterSend: true,
 };
 
 const CONFIG_STORAGE_KEY = 'baAnnotatorBarConfig';
+const POS_STORAGE_KEY = 'baAnnotatorBarPos';
+
+const loadBarPos = (): {x: number; y: number} | null => {
+  try {
+    const raw = window.localStorage.getItem(POS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as {x: number; y: number}) : null;
+  } catch {
+    return null;
+  }
+};
 
 interface BarEntry {
   index: number;
@@ -104,7 +114,16 @@ const GLYPH_PATHS: Record<string, React.ReactNode> = {
       <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" />
     </>
   ),
+  grip: (
+    <>
+      {[6, 12, 18].flatMap((cy) => [
+        <circle key={`a${cy}`} cx="9" cy={cy} r="1.5" fill="currentColor" stroke="none" />,
+        <circle key={`b${cy}`} cx="15" cy={cy} r="1.5" fill="currentColor" stroke="none" />,
+      ])}
+    </>
+  ),
   send: <path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7Z" />,
+  region: <rect x="3.5" y="6" width="17" height="12" rx="1.5" strokeDasharray="3.4 2.6" />,
   spinner: (
     <g className="origin-center animate-spin">
       <circle cx="12" cy="12" r="9" opacity="0.25" />
@@ -155,7 +174,14 @@ const AnnotatorBar = () => {
   const [copied, setCopied] = useState(false);
   const [picking, setPicking] = useState(false);
   const [pickMode, setPickMode] = useState(false);
+  const [barPos, setBarPos] = useState<{x: number; y: number} | null>(loadBarPos);
+  const [dragging, setDragging] = useState(false);
+  const dragOffsetRef = useRef<{dx: number; dy: number} | null>(null);
+  const barPosSavedRef = useRef(barPos);
+  barPosSavedRef.current = barPos;
+  const [regionMode, setRegionMode] = useState(false);
   const [entries, setEntries] = useState<BarEntry[]>([]);
+  const barRef = useRef<HTMLDivElement | null>(null);
   const [editingIndex, setEditingIndex] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
   const [canRestore, setCanRestore] = useState(false);
@@ -313,6 +339,7 @@ const AnnotatorBar = () => {
     if (!isOpen) {
       setPicking(false);
       setPickMode(false);
+      setRegionMode(false);
       return undefined;
     }
     const pickingHandler = (pickingNow: boolean) => {
@@ -321,11 +348,16 @@ const AnnotatorBar = () => {
     const pickModeHandler = (mode: boolean) => {
       setPickMode(mode === true);
     };
+    const regionModeHandler = (mode: boolean) => {
+      setRegionMode(mode === true);
+    };
     webViewPubSub.subscribe('ba-annotate-picking', pickingHandler);
     webViewPubSub.subscribe('ba-annotate-pick-mode', pickModeHandler);
+    webViewPubSub.subscribe('ba-annotate-region-mode', regionModeHandler);
     return () => {
       webViewPubSub.unsubscribe('ba-annotate-picking', pickingHandler);
       webViewPubSub.unsubscribe('ba-annotate-pick-mode', pickModeHandler);
+      webViewPubSub.unsubscribe('ba-annotate-region-mode', regionModeHandler);
     };
   }, [isOpen]);
 
@@ -351,9 +383,45 @@ const AnnotatorBar = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pickMode]);
 
+  const toggleRegionMode = () => {
+    const next = !regionMode;
+    setRegionMode(next);
+    if (next) {
+      // Mutually exclusive with pick mode
+      setPickMode(false);
+      listWebviews().forEach((webview) => {
+        webview
+          .executeJavaScript(
+            'window.baAnnotatorSetPickMode && window.baAnnotatorSetPickMode(false)',
+            false
+          )
+          .catch(() => undefined);
+      });
+    }
+    listWebviews().forEach((webview) => {
+      webview
+        .executeJavaScript(
+          `window.baAnnotatorSetRegionMode && window.baAnnotatorSetRegionMode(${next ? 'true' : 'false'})`,
+          false
+        )
+        .catch(() => undefined);
+    });
+  };
+
   const togglePickMode = () => {
     const next = !pickMode;
     setPickMode(next);
+    if (next) {
+      setRegionMode(false);
+      listWebviews().forEach((webview) => {
+        webview
+          .executeJavaScript(
+            'window.baAnnotatorSetRegionMode && window.baAnnotatorSetRegionMode(false)',
+            false
+          )
+          .catch(() => undefined);
+      });
+    }
     listWebviews().forEach((webview) => {
       webview
         .executeJavaScript(
@@ -460,6 +528,57 @@ const AnnotatorBar = () => {
       clearInterval(timer);
     };
   }, [isOpen]);
+
+  const onBarPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    // Drag starts anywhere on the pill except actual controls.
+    if ((event.target as HTMLElement).closest('button,select,input,textarea,a')) {
+      return;
+    }
+    const bar = barRef.current;
+    if (!bar) {
+      return;
+    }
+    const rect = bar.getBoundingClientRect();
+    dragOffsetRef.current = {dx: event.clientX - rect.left, dy: event.clientY - rect.top};
+    setDragging(true);
+    event.preventDefault();
+  };
+  const onDragMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragOffsetRef.current;
+    if (!d) {
+      return;
+    }
+    const width = barRef.current?.offsetWidth ?? 320;
+    const height = barRef.current?.offsetHeight ?? 48;
+    const x = Math.min(Math.max(event.clientX - d.dx, -width + 80), window.innerWidth - 60);
+    const y = Math.min(
+      Math.max(event.clientY - d.dy, 0),
+      window.innerHeight - Math.min(height, 40)
+    );
+    setBarPos({x, y});
+  };
+  const onDragEnd = () => {
+    if (!dragOffsetRef.current) {
+      return;
+    }
+    dragOffsetRef.current = null;
+    setDragging(false);
+    try {
+      if (barPosSavedRef.current) {
+        window.localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(barPosSavedRef.current));
+      }
+    } catch {
+      /* storage unavailable — position stays in memory */
+    }
+  };
+  const resetBarPos = () => {
+    setBarPos(null);
+    try {
+      window.localStorage.removeItem(POS_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  };
 
   const totalCount = useMemo(() => entries.length, [entries]);
 
@@ -618,6 +737,15 @@ const AnnotatorBar = () => {
 
   const turnOff = () => {
     setPickMode(false);
+    setRegionMode(false);
+    listWebviews().forEach((webview) => {
+      webview
+        .executeJavaScript(
+          'window.baAnnotatorSetRegionMode && window.baAnnotatorSetRegionMode(false)',
+          false
+        )
+        .catch(() => undefined);
+    });
     listWebviews().forEach((webview) => {
       webview
         .executeJavaScript(
@@ -642,13 +770,27 @@ const AnnotatorBar = () => {
   }
 
   return (
-    <div className="pointer-events-none relative z-50 pt-1 pb-2">
-      {(picking || pickMode) && (
+    <div
+      className={`pointer-events-none z-50 ${barPos ? 'fixed' : 'relative pt-1 pb-2'}`}
+      style={barPos ? {left: barPos.x, top: barPos.y, width: 'max-content'} : undefined}
+    >
+      {dragging && (
+        <div
+          className="pointer-events-auto fixed inset-0 z-[60] cursor-grabbing"
+          style={{touchAction: 'none'}}
+          onPointerMove={onDragMove}
+          onPointerUp={onDragEnd}
+          onPointerCancel={onDragEnd}
+        />
+      )}
+      {(picking || pickMode || regionMode) && (
         <div className="pointer-events-none mx-auto mb-1.5 flex w-fit items-center gap-1.5 rounded-full bg-blue-500/95 px-3 py-1 text-[11px] font-semibold text-white shadow-lg">
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
-          {pickMode
-            ? 'Pick mode — click an element · Esc to exit'
-            : 'Picking element — click to mark'}
+          {regionMode
+            ? 'Region mode — drag a rectangle · Esc to exit'
+            : pickMode
+              ? 'Pick mode — click an element · Esc to exit'
+              : 'Picking element — click to mark'}
         </div>
       )}
       {showTour && (
@@ -682,11 +824,23 @@ const AnnotatorBar = () => {
         </div>
       )}
       <div
-        className={`pointer-events-auto mx-auto w-fit max-w-[92%] rounded-full bg-[#111a31]/95 px-4 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.55)] ${
-          picking || pickMode ? 'ring-2 ring-blue-400/80' : 'ring-1 ring-white/10'
-        }`}
+        ref={barRef}
+        onPointerDown={onBarPointerDown}
+        onDoubleClick={resetBarPos}
+        title="Потяни за пустой край/ручку, чтобы переместить; двойной клик — вернуть вниз по центру"
+        className={`pointer-events-auto w-fit max-w-[92vw] touch-none rounded-full bg-[#111a31]/95 px-4 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.55)] select-none ${
+          barPos ? '' : 'mx-auto'
+        } ${
+          picking || pickMode || regionMode ? 'ring-2 ring-blue-400/80' : 'ring-1 ring-white/10'
+        } ${dragging ? 'cursor-grabbing' : ''}`}
       >
         <div className="flex items-center gap-3 text-slate-200">
+          <span
+            className="flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-slate-500"
+            aria-hidden="true"
+          >
+            <BarGlyph name="grip" fontSize={14} />
+          </span>
           <button
             type="button"
             title={pickMode ? 'Exit pick mode (Esc)' : 'Pick element to mark — no need to hold Alt'}
@@ -700,6 +854,22 @@ const AnnotatorBar = () => {
             }`}
           >
             <BarGlyph name="crosshair" fontSize={19} />
+          </button>
+          <button
+            type="button"
+            title={
+              regionMode ? 'Exit region select (Esc)' : 'Select area — capture as image to chat'
+            }
+            aria-label={regionMode ? 'Exit region select' : 'Select area to attach'}
+            aria-pressed={regionMode}
+            onClick={toggleRegionMode}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              regionMode
+                ? 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/70'
+                : 'text-slate-100 hover:bg-white/10'
+            }`}
+          >
+            <BarGlyph name="region" fontSize={19} />
           </button>
           <span className="-mx-1.5 h-5 w-px bg-white/15" aria-hidden="true" />
           <button

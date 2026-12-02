@@ -12,6 +12,8 @@ import {ipcMain, type WebContents} from 'electron';
 import {spawn, type ChildProcessWithoutNullStreams} from 'child_process';
 import os from 'os';
 import fs from 'fs';
+import path from 'path';
+import {pathToFileURL} from 'url';
 import {randomUUID} from 'crypto';
 import {IPC_MAIN_CHANNELS} from '../common/constants';
 import {resolveExecutable} from './resolve-executable';
@@ -122,6 +124,113 @@ const call = (
 
 const notify = (state: SessionState, method: string, params?: unknown): void => {
   writeLine(state, {jsonrpc: '2.0', method, params});
+};
+
+interface IncomingAttachment {
+  name: string;
+  mimeType: string;
+  data: string; // base64, no data: prefix
+}
+
+const MAX_PROMPT_ATTACHMENTS = 10;
+const MAX_ATTACHMENT_B64 = 28 * 1024 * 1024; // ~20 MB decoded
+const MAX_INLINE_TEXT_BYTES = 256 * 1024;
+
+const TEXT_MIME_PREFIXES = ['text/'];
+const TEXT_MIME_TYPES = new Set([
+  'application/json',
+  'application/xml',
+  'application/javascript',
+  'application/typescript',
+  'application/yaml',
+  'application/x-yaml',
+  'application/sql',
+  'application/csv',
+  'application/toml',
+  'application/x-sh',
+]);
+
+const looksLikeText = (mimeType: string, buf: Buffer): boolean => {
+  const mime = (mimeType || '').toLowerCase();
+  if (TEXT_MIME_PREFIXES.some((p) => mime.startsWith(p)) || TEXT_MIME_TYPES.has(mime)) {
+    return true;
+  }
+  if (mime && mime !== 'application/octet-stream' && !mime.startsWith('application/json')) {
+    // Known binary family (images handled separately, octet-stream checked by content)
+    if (!mime.startsWith('application/')) return false;
+  }
+  const probe = buf.subarray(0, 8192);
+  return !probe.includes(0);
+};
+
+const normalizeAttachments = (raw: unknown): IncomingAttachment[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: IncomingAttachment[] = [];
+  for (const item of raw.slice(0, MAX_PROMPT_ATTACHMENTS)) {
+    if (!item || typeof item !== 'object') continue;
+    const {name, mimeType, data} = item as Record<string, unknown>;
+    if (typeof data !== 'string' || !data || data.length > MAX_ATTACHMENT_B64) continue;
+    out.push({
+      name: typeof name === 'string' && name.trim() ? name.trim().slice(0, 200) : 'file',
+      mimeType: typeof mimeType === 'string' && mimeType ? mimeType : 'application/octet-stream',
+      data,
+    });
+  }
+  return out;
+};
+
+const buildPromptBlocks = (
+  text: string,
+  attachments: IncomingAttachment[]
+): Array<Record<string, unknown>> => {
+  const blocks: Array<Record<string, unknown>> = [];
+  if (text) {
+    blocks.push({type: 'text', text});
+  }
+  for (const att of attachments) {
+    if (att.mimeType.toLowerCase().startsWith('image/')) {
+      blocks.push({type: 'image', data: att.data, mimeType: att.mimeType});
+      continue;
+    }
+    let bytes: Buffer | null = null;
+    try {
+      bytes = Buffer.from(att.data, 'base64');
+    } catch {
+      bytes = null;
+    }
+    if (bytes && bytes.length <= MAX_INLINE_TEXT_BYTES && looksLikeText(att.mimeType, bytes)) {
+      blocks.push({
+        type: 'resource',
+        resource: {
+          uri: `pokefix://attachment/${encodeURIComponent(att.name)}`,
+          mimeType: att.mimeType,
+          text: bytes.toString('utf8'),
+        },
+      });
+      continue;
+    }
+    // Too big / binary: stage into tmp and hand the agent a file:// link —
+    // hermes reads it from disk (it runs on this same machine).
+    try {
+      const dir = path.join(os.tmpdir(), 'pokefix-attachments');
+      fs.mkdirSync(dir, {recursive: true});
+      const safe = att.name.replace(/[^\w. ()[\]-]/g, '_').slice(-80) || 'file';
+      const fp = path.join(dir, `${Date.now()}-${safe}`);
+      fs.writeFileSync(fp, bytes ?? Buffer.from(att.data, 'base64'));
+      blocks.push({
+        type: 'resource_link',
+        uri: pathToFileURL(fp).href,
+        name: att.name,
+        mimeType: att.mimeType,
+      });
+    } catch {
+      blocks.push({type: 'text', text: `[Вложение «${att.name}» не удалось передать агенту]`});
+    }
+  }
+  if (blocks.length === 0) {
+    blocks.push({type: 'text', text: 'См. вложения.'});
+  }
+  return blocks;
 };
 
 const TURN_TIMEOUT_MS = 4 * 60 * 1000;
@@ -421,46 +530,50 @@ export const initAgentChat = (): void => {
       spawnSession(request?.agentId, request?.cwd, event.sender)
   );
 
-  ipcMain.handle(IPC_MAIN_CHANNELS.AGENT_CHAT_SEND, async (_event, payload: {text?: unknown}) => {
-    const state = current;
-    const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
-    if (!state) {
-      return {ok: false, error: 'No agent session — pick an agent first.'};
-    }
-    if (!text) {
-      return {ok: false, error: 'Empty message'};
-    }
-    if (state.activePromptId !== null) {
-      return {ok: false, error: 'Agent is still answering — wait or stop it.'};
-    }
-    const sentId = state.nextId;
-    state.turnChunkSeen = false;
-    const promptResult = call(
-      state,
-      'session/prompt',
-      {sessionId: state.sessionId, prompt: [{type: 'text', text}]},
-      undefined
-    );
-    state.activePromptId = sentId;
-    armTurnWatchdog(state);
-    promptResult
-      .then((res) => {
-        const stopReason =
-          typeof res === 'object' && res !== null && 'stopReason' in res
-            ? String((res as {stopReason?: unknown}).stopReason ?? 'end_turn')
-            : 'end_turn';
-        completeTurn(state, stopReason);
-        return undefined;
-      })
-      .catch((error: Error) => {
-        completeTurn(state, 'error');
-        sendTo(state, IPC_MAIN_CHANNELS.AGENT_CHAT_EVENT, {
-          type: 'error',
-          message: error.message,
+  ipcMain.handle(
+    IPC_MAIN_CHANNELS.AGENT_CHAT_SEND,
+    async (_event, payload: {text?: unknown; attachments?: unknown}) => {
+      const state = current;
+      const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+      const attachments = normalizeAttachments(payload?.attachments);
+      if (!state) {
+        return {ok: false, error: 'No agent session — pick an agent first.'};
+      }
+      if (!text && attachments.length === 0) {
+        return {ok: false, error: 'Empty message'};
+      }
+      if (state.activePromptId !== null) {
+        return {ok: false, error: 'Agent is still answering — wait or stop it.'};
+      }
+      const sentId = state.nextId;
+      state.turnChunkSeen = false;
+      const promptResult = call(
+        state,
+        'session/prompt',
+        {sessionId: state.sessionId, prompt: buildPromptBlocks(text, attachments)},
+        undefined
+      );
+      state.activePromptId = sentId;
+      armTurnWatchdog(state);
+      promptResult
+        .then((res) => {
+          const stopReason =
+            typeof res === 'object' && res !== null && 'stopReason' in res
+              ? String((res as {stopReason?: unknown}).stopReason ?? 'end_turn')
+              : 'end_turn';
+          completeTurn(state, stopReason);
+          return undefined;
+        })
+        .catch((error: Error) => {
+          completeTurn(state, 'error');
+          sendTo(state, IPC_MAIN_CHANNELS.AGENT_CHAT_EVENT, {
+            type: 'error',
+            message: error.message,
+          });
         });
-      });
-    return {ok: true};
-  });
+      return {ok: true};
+    }
+  );
 
   ipcMain.handle(IPC_MAIN_CHANNELS.AGENT_CHAT_CANCEL, () => {
     const state = current;

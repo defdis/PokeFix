@@ -2,10 +2,10 @@ import {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Icon} from '@iconify/react';
 import cx from 'classnames';
 import {IPC_MAIN_CHANNELS} from 'common/constants';
-import {subscribeAgentChat} from '../../lib/agentChatBus';
+import {subscribeAgentChat, type AgentChatAttachment} from '../../lib/agentChatBus';
 
 type ChatItem =
-  | {id: string; kind: 'user'; text: string}
+  | {id: string; kind: 'user'; text: string; files?: string[]}
   | {id: string; kind: 'assistant'; text: string; streaming?: boolean}
   | {id: string; kind: 'tool'; toolId: string; title: string; status: string; text?: string}
   | {id: string; kind: 'note'; text: string; tone?: 'error' | 'info'};
@@ -27,6 +27,7 @@ interface AgentAvailability {
 const CWD_KEY = 'baAgentCwd'; // shared with the annotation plane — one project folder everywhere
 const AGENT_KEY = 'baChatAgent';
 const OPEN_KEY = 'baChatOpen';
+const POS_KEY = 'baChatPos';
 
 /** Minimal safe markup: fenced code blocks + inline code, everything else is plain text. */
 const renderInline = (text: string, keyPrefix: string) => {
@@ -92,6 +93,18 @@ const ChatMessage = memo(function ChatMessage({item}: {item: ChatItem}) {
       <div className="flex justify-end">
         <div className="max-w-[82%] rounded-2xl rounded-br-md bg-sky-600/90 px-3 py-2 text-[12px] leading-snug [overflow-wrap:anywhere] break-words text-white">
           {item.text}
+          {item.files && item.files.length > 0 && (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {item.files.map((name) => (
+                <span
+                  key={name}
+                  className="rounded bg-black/25 px-1.5 py-0.5 text-[10px] text-sky-100"
+                >
+                  📎 {name}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -162,6 +175,10 @@ const AgentChat = () => {
   const [unread, setUnread] = useState(false);
   const unreadRef = useRef(false);
   const [pendingText, setPendingText] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<
+    Array<AgentChatAttachment & {id: string; preview: string | null}>
+  >([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
   const idRef = useRef(0);
@@ -171,6 +188,25 @@ const AgentChat = () => {
 
   const scrollRaf = useRef<number | null>(null);
   const lastScrollHeight = useRef(0);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{dx: number; dy: number} | null>(null);
+  const [panelPos, setPanelPos] = useState<{x: number; y: number} | null>(() => {
+    try {
+      const raw = window.localStorage.getItem(POS_KEY);
+      return raw ? (JSON.parse(raw) as {x: number; y: number}) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [dragging, setDragging] = useState(false);
+  useEffect(() => {
+    try {
+      if (panelPos) window.localStorage.setItem(POS_KEY, JSON.stringify(panelPos));
+      else window.localStorage.removeItem(POS_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, [panelPos]);
   const scrollToBottom = useCallback((force = false) => {
     if (scrollRaf.current !== null) {
       return; // one flush per frame is enough
@@ -179,11 +215,14 @@ const AgentChat = () => {
       scrollRaf.current = null;
       const el = scrollRef.current;
       if (!el) return;
-      if (force || stickToBottom.current) {
-        if (force || el.scrollHeight !== lastScrollHeight.current) {
-          el.scrollTop = el.scrollHeight;
-          lastScrollHeight.current = el.scrollHeight;
-        }
+      if (force) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollHeight.current = el.scrollHeight;
+        return;
+      }
+      if (stickToBottom.current && el.scrollHeight !== lastScrollHeight.current) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollHeight.current = el.scrollHeight;
       }
     });
   }, []);
@@ -244,6 +283,20 @@ const AgentChat = () => {
         if (event.type === 'send') {
           setOpen(true);
           setPendingText(event.text);
+          return;
+        }
+        if (event.type === 'attach') {
+          setOpen(true);
+          setAttachments((prev) => [
+            ...prev,
+            ...event.attachments.slice(0, Math.max(0, 8 - prev.length)).map((att) => ({
+              ...att,
+              id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              preview: att.mimeType.startsWith('image/')
+                ? `data:${att.mimeType};base64,${att.data}`
+                : null,
+            })),
+          ]);
         }
       }),
     []
@@ -374,7 +427,20 @@ const AgentChat = () => {
     if (open) {
       unreadRef.current = false;
       setUnread(false);
+      stickToBottom.current = true;
+      lastScrollHeight.current = 0;
+      const raf = requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const el = scrollRef.current;
+          if (el) {
+            el.scrollTop = el.scrollHeight;
+            lastScrollHeight.current = el.scrollHeight;
+          }
+        });
+      });
+      return () => cancelAnimationFrame(raf);
     }
+    return undefined;
   }, [open]);
 
   // Permission cards render below the fold when the user is scrolled up (or
@@ -392,19 +458,80 @@ const AgentChat = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [permission]);
 
+  const MAX_ATTACHMENTS = 8;
+  const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const url = String(reader.result ?? '');
+        const comma = url.indexOf(',');
+        resolve(comma >= 0 ? url.slice(comma + 1) : url);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+      reader.readAsDataURL(file);
+    });
+
+  const addFiles = async (files: FileList | null) => {
+    if (!files) {
+      return;
+    }
+    const picked = Array.from(files).slice(0, MAX_ATTACHMENTS);
+    const loaded: Array<AgentChatAttachment & {id: string; preview: string | null}> = [];
+    for (const file of picked) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        pushNote(`«${file.name}» больше 20 МБ — пропущен`, 'error');
+        continue;
+      }
+      try {
+        const data = await readFileAsBase64(file);
+        const mimeType = file.type || 'application/octet-stream';
+        loaded.push({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name,
+          mimeType,
+          data,
+          preview: mimeType.startsWith('image/') ? `data:${mimeType};base64,${data}` : null,
+        });
+      } catch {
+        pushNote(`Не удалось прочитать «${file.name}»`, 'error');
+      }
+    }
+    if (loaded.length) {
+      setAttachments((prev) => [...prev, ...loaded].slice(0, MAX_ATTACHMENTS));
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  };
+
   const sendText = async (rawText: string) => {
     const text = rawText.trim();
-    if (!text || running || status !== 'ready') return;
-    setItems((prev) => [...prev, {id: nextId(), kind: 'user', text}]);
+    const atts = attachments;
+    if ((!text && atts.length === 0) || running || status !== 'ready') return;
+    const outgoing = atts.map(({name, mimeType, data}) => ({name, mimeType, data}));
+    setItems((prev) => [
+      ...prev,
+      {
+        id: nextId(),
+        kind: 'user',
+        text: text || 'См. вложения.',
+        files: atts.map((att) => att.name),
+      },
+    ]);
+    setAttachments([]);
     setRunning(true);
     stickToBottom.current = true;
     try {
       const result = await window.electron.ipcRenderer.invoke<
-        {text: string},
+        {text: string; attachments?: Array<{name: string; mimeType: string; data: string}>},
         {ok: boolean; error?: string}
-      >(IPC_MAIN_CHANNELS.AGENT_CHAT_SEND, {text});
+      >(IPC_MAIN_CHANNELS.AGENT_CHAT_SEND, {text: text || 'См. вложения.', attachments: outgoing});
       if (!result.ok) {
         setRunning(false);
+        setAttachments((prev) => (prev.length === 0 ? atts : prev));
         pushNote(result.error ?? 'Не удалось отправить', 'error');
       }
     } catch (error) {
@@ -419,7 +546,7 @@ const AgentChat = () => {
 
   const send = async () => {
     const text = input.trim();
-    if (!text) return;
+    if (!text && attachments.length === 0) return;
     setInput('');
     await sendText(text);
   };
@@ -451,6 +578,7 @@ const AgentChat = () => {
     setItems([]);
     setTokens(null);
     setPermission(null);
+    setAttachments([]);
     setStatus('idle');
     void spawn(agentId);
   };
@@ -496,6 +624,29 @@ const AgentChat = () => {
     setPermission(null);
   };
 
+  const onPanelPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button,select,input,textarea,a')) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const rect = panel.getBoundingClientRect();
+    dragRef.current = {dx: e.clientX - rect.left, dy: e.clientY - rect.top};
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging(true);
+  };
+  const onPanelPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const w = panelRef.current?.offsetWidth ?? 400;
+    const x = Math.min(Math.max(e.clientX - d.dx, -w + 120), window.innerWidth - 80);
+    const y = Math.min(Math.max(e.clientY - d.dy, 0), window.innerHeight - 48);
+    setPanelPos({x, y});
+  };
+  const endDrag = () => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    setDragging(false);
+  };
+
   const cwdShort = useMemo(() => {
     if (!cwd) return '~';
     return cwd.length > 34 ? `…${cwd.slice(-33)}` : cwd;
@@ -520,9 +671,25 @@ const AgentChat = () => {
 
       {/* Panel */}
       {open && (
-        <div className="fixed right-5 bottom-14 z-40 flex h-[540px] w-[400px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0d1526]/95 shadow-[0_24px_60px_rgba(0,0,0,0.6)] backdrop-blur-xl">
+        <div
+          ref={panelRef}
+          style={
+            panelPos
+              ? {left: panelPos.x, top: panelPos.y, right: 'auto', bottom: 'auto'}
+              : undefined
+          }
+          className="fixed right-5 bottom-14 z-40 flex h-[540px] w-[400px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0d1526]/95 shadow-[0_24px_60px_rgba(0,0,0,0.6)] backdrop-blur-xl"
+        >
           {/* header */}
-          <div className="flex h-11 shrink-0 items-center gap-2 border-b border-white/10 px-3">
+          <div
+            className={`flex h-11 shrink-0 touch-none items-center gap-2 border-b border-white/10 px-3 select-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+            onPointerDown={onPanelPointerDown}
+            onPointerMove={onPanelPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onDoubleClick={() => setPanelPos(null)}
+            title="Потяни, чтобы переместить; двойной клик — вернуть в угол"
+          >
             <span className="flex h-6 w-6 items-center justify-center rounded-md bg-sky-500/15">
               <Icon icon="lucide:messages-square" fontSize={14} className="text-sky-400" />
             </span>
@@ -595,6 +762,7 @@ const AgentChat = () => {
               stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
             }}
             className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3"
+            onLoadCapture={() => scrollToBottom()}
           >
             {items.length === 0 && status !== 'failed' && (
               <div className="rounded-xl border border-white/5 bg-white/[0.03] px-3 py-3 text-[11.5px] leading-relaxed text-slate-400">
@@ -655,8 +823,96 @@ const AgentChat = () => {
             )}
           </div>
 
+          {/* attachments */}
+          {attachments.length > 0 && (
+            <div className="flex shrink-0 flex-wrap gap-1.5 border-t border-white/10 px-3 pt-2">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="flex max-w-[180px] items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 py-1 pr-1 pl-1.5 text-[10px] text-slate-200"
+                >
+                  {att.preview ? (
+                    <img
+                      src={att.preview}
+                      alt={att.name}
+                      className="h-7 w-7 shrink-0 rounded object-cover"
+                    />
+                  ) : (
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="14"
+                      height="14"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="shrink-0 text-slate-400"
+                      aria-hidden="true"
+                    >
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <path d="M14 2v6h6" />
+                    </svg>
+                  )}
+                  <span className="truncate">{att.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(att.id)}
+                    aria-label={`Убрать ${att.name}`}
+                    className="rounded-full p-0.5 text-slate-500 hover:bg-white/10 hover:text-slate-100"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="10"
+                      height="10"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                    >
+                      <path d="M5 5l14 14M19 5L5 19" />
+                    </svg>
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
           {/* input */}
           <div className="flex shrink-0 items-end gap-2 border-t border-white/10 p-2.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.txt,.md,.markdown,.json,.csv,.tsv,.log,.xml,.yaml,.yml,.toml,.ini,.pdf,.doc,.docx,.rtf,.html"
+              className="hidden"
+              onChange={(e) => {
+                void addFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={status !== 'ready'}
+              title="Прикрепить файлы"
+              aria-label="Прикрепить файлы"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-400 transition-colors hover:bg-white/5 hover:text-sky-300 disabled:opacity-40"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="17"
+                height="17"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21.4 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
+            </button>
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -686,7 +942,9 @@ const AgentChat = () => {
               <button
                 type="button"
                 onClick={() => void send()}
-                disabled={status !== 'ready' || input.trim().length === 0}
+                disabled={
+                  status !== 'ready' || (input.trim().length === 0 && attachments.length === 0)
+                }
                 title="Отправить"
                 className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-500 text-white transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
               >

@@ -44,6 +44,7 @@ export const IPC_MAIN_CHANNELS = {
   MCP_COMMAND_RESPONSE: 'mcp-command-response',
   SCREENSHOT: 'screenshot',
   SCREENSHOT_ALL: 'screenshot:All',
+  CAPTURE_REGION: 'capture-region',
   OPEN_DEVTOOLS: 'open-devtools',
   RESIZE_DEVTOOLS: 'resize-devtools',
   CLOSE_DEVTOOLS: 'close-devtools',

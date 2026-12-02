@@ -253,7 +253,7 @@ const DEFAULT_CONFIG: BaAnnotatorConfig = {
   fullText: true,
   computedStyles: false,
   // Opt-in: copying marks should not wipe them unless the user asked for it.
-  clearAfterCopy: false,
+  clearAfterCopy: true,
 };
 
 // Fast path for pages where annotations were never used: the mousemove
@@ -509,6 +509,106 @@ const baSetPicking = (picking: boolean) => {
   baPicking = picking;
   ipcRenderer.sendToHost('ba-annotate-picking', picking);
 };
+
+// ────────── Region capture: drag-select → host grabs the frame ──────────
+// The annotator bar toggles this with window.baAnnotatorSetRegionMode. The
+// overlay is a plain fixed div (not part of the page DOM semantics) that
+// swallows pointer events; on mouseup the host (webContents.capturePage)
+// screenshots the viewport rect. The selection never reaches the page.
+let baRegionMode = false;
+let baRegionOverlay: HTMLDivElement | null = null;
+let baRegionBox: HTMLDivElement | null = null;
+let baRegionStart: {x: number; y: number} | null = null;
+
+const baRegionEnsureEls = (): void => {
+  if (baRegionOverlay) {
+    return;
+  }
+  const overlay = document.createElement('div');
+  overlay.id = 'ba-region-overlay';
+  overlay.style.cssText =
+    'position:fixed;inset:0;z-index:2147483647;cursor:crosshair;background:rgba(8,12,24,0.12);';
+  const box = document.createElement('div');
+  box.id = 'ba-region-box';
+  box.style.cssText =
+    'position:fixed;display:none;z-index:2147483647;border:2px solid #38bdf8;' +
+    'background:rgba(56,189,248,0.18);pointer-events:none;';
+  const drawBox = (a: {x: number; y: number}, b: {x: number; y: number}) => {
+    const x = Math.min(a.x, b.x);
+    const y = Math.min(a.y, b.y);
+    box.style.left = `${x}px`;
+    box.style.top = `${y}px`;
+    box.style.width = `${Math.abs(a.x - b.x)}px`;
+    box.style.height = `${Math.abs(a.y - b.y)}px`;
+    box.style.display = 'block';
+  };
+  overlay.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    baRegionStart = {x: event.clientX, y: event.clientY};
+    drawBox(baRegionStart, baRegionStart);
+  });
+  overlay.addEventListener('mousemove', (event) => {
+    if (baRegionStart) {
+      drawBox(baRegionStart, {x: event.clientX, y: event.clientY});
+    }
+  });
+  overlay.addEventListener('mouseup', (event) => {
+    if (!baRegionStart) {
+      return;
+    }
+    const start = baRegionStart;
+    baRegionStart = null;
+    const rect = {
+      x: Math.min(start.x, event.clientX),
+      y: Math.min(start.y, event.clientY),
+      width: Math.abs(event.clientX - start.x),
+      height: Math.abs(event.clientY - start.y),
+    };
+    const bigEnough = rect.width >= 8 && rect.height >= 8;
+    baSetRegionMode(false);
+    if (bigEnough) {
+      ipcRenderer.sendToHost('ba-annotate-region', rect);
+    }
+  });
+  overlay.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    baSetRegionMode(false);
+  });
+  document.documentElement.appendChild(overlay);
+  document.documentElement.appendChild(box);
+  baRegionOverlay = overlay;
+  baRegionBox = box;
+};
+
+const baSetRegionMode = (enabled: boolean): boolean => {
+  const next = Boolean(enabled);
+  if (baRegionMode === next) {
+    return baRegionMode;
+  }
+  baRegionMode = next;
+  if (baRegionMode) {
+    // Mutually exclusive with pick mode.
+    baSetPickMode(false);
+    baHideHover();
+    baRegionEnsureEls();
+    if (baRegionOverlay) {
+      baRegionOverlay.style.display = 'block';
+    }
+  } else {
+    if (baRegionOverlay) {
+      baRegionOverlay.style.display = 'none';
+    }
+    if (baRegionBox) {
+      baRegionBox.style.display = 'none';
+    }
+    baRegionStart = null;
+  }
+  ipcRenderer.sendToHost('ba-annotate-region-mode', baRegionMode);
+  return baRegionMode;
+};
+
+const baAnnotatorSetRegionMode = baSetRegionMode;
 
 const baIsOwnElement = (target: EventTarget | null): boolean =>
   target instanceof Element &&
@@ -887,6 +987,12 @@ const baShowPopover = (element: Element, rect: DOMRect, nextIndex: number) => {
 };
 
 const baAnnotateClick = (event: MouseEvent) => {
+  if (baRegionMode) {
+    // Region-select overlay owns the pointer right now.
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   const state = baReadState();
   if (!state.active) {
     return;
@@ -992,9 +1098,11 @@ const baAnnotatorInit = () => {
   contextBridge.exposeInMainWorld('baAnnotatorSetEnabled', baSetEnabled);
   contextBridge.exposeInMainWorld('baAnnotatorToggle', baToggleMode);
   contextBridge.exposeInMainWorld('baAnnotatorSetPickMode', baSetPickMode);
+  contextBridge.exposeInMainWorld('baAnnotatorSetRegionMode', baAnnotatorSetRegionMode);
   contextBridge.exposeInMainWorld('baAnnotatorGetPickMode', () => baPickMode);
   // A fresh preload (page reload/navigation) resets pick mode — tell the host.
   ipcRenderer.sendToHost('ba-annotate-pick-mode', baPickMode);
+  ipcRenderer.sendToHost('ba-annotate-region-mode', baRegionMode);
 
   window.addEventListener('click', (event) => baAnnotateClick(event as MouseEvent), true);
   // Preload runs at document_start, where documentElement is still null —
@@ -1021,6 +1129,10 @@ const baAnnotatorInit = () => {
       return;
     }
     if (event.key === 'Escape') {
+      if (baRegionMode) {
+        baSetRegionMode(false);
+        return;
+      }
       if (baPickMode) {
         baSetPickMode(false);
       }

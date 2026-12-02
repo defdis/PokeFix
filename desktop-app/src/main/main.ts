@@ -25,6 +25,7 @@ import {
 import store from '../store';
 import {initWebviewContextMenu} from './webview-context-menu/register';
 import {initScreenshotHandlers} from './screenshot';
+import {initRegionCapture} from './region-capture';
 import {initDevtoolsHandlers} from './devtools';
 import {initWebviewStorageManagerHandlers} from './webview-storage-manager';
 import {initNativeFunctionHandlers} from './native-functions';
@@ -116,6 +117,7 @@ const getMainWindow = () => mainWindow;
 initAppMetaHandlers();
 initWebviewContextMenu();
 initScreenshotHandlers();
+initRegionCapture();
 initWebviewStorageManagerHandlers();
 initNativeFunctionHandlers();
 initAgentChat();
