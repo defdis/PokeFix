@@ -898,22 +898,27 @@ const baDrawMarks = (state: BaAnnotationState) => {
   });
 };
 
-const baShowPopover = (element: Element, rect: DOMRect, nextIndex: number) => {
+const baShowPopover = (element: Element, nextIndex: number, anchorX: number, anchorY: number) => {
   baHidePopover();
   const popover = document.createElement('div');
   popover.id = 'ba-annotator-popover';
-  // Clamp inside the viewport: a mark near the right or bottom edge must
-  // never push the popover out of the visible guest area (it was cropped and
-  // unusable there).
+  // Popover follows the click point, not the element: for very tall elements
+  // the rect bottom can be far below the cursor (long article bodies etc.).
+  // Anchor 14px below the cursor; flip above it when there is no room below.
   const popoverWidth = 240 + 20;
   const popoverHeight = 170;
+  const viewTop = window.scrollY;
+  const viewBottom = window.scrollY + window.innerHeight;
+  const clampDoc = (value: number) =>
+    Math.min(Math.max(value, viewTop + 4), viewBottom - popoverHeight - 4);
+  let popTop = anchorY + 14;
+  if (popTop + popoverHeight > viewBottom - 4) {
+    popTop = anchorY - popoverHeight - 10;
+  }
+  popTop = clampDoc(popTop);
   const popLeft = Math.min(
-    Math.max(4, rect.left + window.scrollX),
-    Math.max(4, window.innerWidth + window.scrollX - popoverWidth)
-  );
-  const popTop = Math.min(
-    rect.bottom + window.scrollY + 6,
-    Math.max(4, window.innerHeight + window.scrollY - popoverHeight)
+    Math.max(window.scrollX + 4, anchorX + 12),
+    Math.max(window.scrollX + 4, window.scrollX + window.innerWidth - popoverWidth - 4)
   );
   popover.style.cssText =
     'position:absolute;left:' +
@@ -1012,8 +1017,13 @@ const baAnnotateClick = (event: MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
     const nextIndex = state.items.length + 1;
-    const rect = target.getBoundingClientRect();
-    baShowPopover(target, rect, nextIndex);
+    // Anchor to the click point (document coordinates), not to the element box.
+    baShowPopover(
+      target,
+      nextIndex,
+      event.clientX + window.scrollX,
+      event.clientY + window.scrollY
+    );
     return;
   }
   baHidePopover();
