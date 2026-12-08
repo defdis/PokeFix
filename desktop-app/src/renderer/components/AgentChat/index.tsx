@@ -660,7 +660,7 @@ const AgentChat = () => {
           type="button"
           onClick={() => setOpen(true)}
           aria-label="Open agent chat"
-          className="fixed right-5 bottom-14 z-40 flex h-14 w-14 items-center justify-center rounded-full border border-white/10 bg-gradient-to-br from-sky-500 to-blue-700 text-white shadow-[0_10px_30px_rgba(2,132,199,0.45)] transition-transform hover:scale-105"
+          className="fixed right-5 bottom-14 z-50 flex h-14 w-14 items-center justify-center rounded-full border border-white/10 bg-gradient-to-br from-sky-500 to-blue-700 text-white shadow-[0_10px_30px_rgba(2,132,199,0.45)] transition-transform hover:scale-105"
         >
           <Icon icon="lucide:message-circle" fontSize={24} />
           {unread && (
@@ -678,7 +678,7 @@ const AgentChat = () => {
               ? {left: panelPos.x, top: panelPos.y, right: 'auto', bottom: 'auto'}
               : undefined
           }
-          className="fixed right-5 bottom-14 z-40 flex h-[540px] w-[400px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0d1526]/95 shadow-[0_24px_60px_rgba(0,0,0,0.6)] backdrop-blur-xl"
+          className="fixed right-5 bottom-14 z-50 flex h-[540px] w-[400px] max-w-[calc(100vw-2.5rem)] [transform:translateZ(0)] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0d1526] shadow-[0_24px_60px_rgba(0,0,0,0.6)] [will-change:transform]"
         >
           {/* header */}
           <div
@@ -761,7 +761,7 @@ const AgentChat = () => {
               const el = e.currentTarget;
               stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
             }}
-            className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3"
+            className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3 select-text"
             onLoadCapture={() => scrollToBottom()}
           >
             {items.length === 0 && status !== 'failed' && (
