@@ -26,11 +26,25 @@ export interface ScreenshotResult {
 
 const CAPTURE_ATTEMPTS = 3;
 const CAPTURE_RETRY_DELAY_MS = 250;
+// A hung executeJavaScript/capturePage never settles its promise, which used to
+// leave the MCP screenshot tool PENDING forever. Bound every await so the
+// tool fails with a diagnosable reason instead.
+const CAPTURE_STEP_TIMEOUT_MS = 5_000;
 
 const delay = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
+
+const withTimeout = <T>(promise: Promise<T>, ms: number, what: string): Promise<T> => {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+};
 
 export const captureImage = async (
   webContentsId: number
@@ -42,7 +56,9 @@ export const captureImage = async (
   const WebContents = webContents.fromId(webContentsId);
 
   // One round trip: make the background opaque unless we already did it.
-  await WebContents?.executeJavaScript(`
+  // A hung renderer (blocked main thread) must not wedge the capture path.
+  await withTimeout(
+    WebContents?.executeJavaScript(`
     (() => {
       if (window.isExecuted) {
         return;
@@ -53,7 +69,13 @@ export const captureImage = async (
       }
       window.isExecuted = true;
     })();
-  `);
+  `) ?? Promise.resolve(),
+    CAPTURE_STEP_TIMEOUT_MS,
+    'capture pre-probe'
+  ).catch(() => {
+    // The white-background probe is best-effort; the capture attempts below
+    // carry their own timeouts.
+  });
 
   // capturePage throws (e.g. UnknownVizError) or hands back an empty frame
   // while the guest's compositor surface is still settling — typically right
@@ -66,7 +88,11 @@ export const captureImage = async (
       await delay(CAPTURE_RETRY_DELAY_MS);
     }
     try {
-      image = await WebContents?.capturePage();
+      image = await withTimeout(
+        WebContents?.capturePage() ?? Promise.reject(new Error('webContents is gone')),
+        CAPTURE_STEP_TIMEOUT_MS,
+        'capturePage'
+      );
       lastError = undefined;
       if (image !== undefined && !image.isEmpty()) {
         return image;
