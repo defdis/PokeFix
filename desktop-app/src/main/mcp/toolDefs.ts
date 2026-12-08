@@ -106,6 +106,29 @@ export const toolDefs = {
         .describe('Optional device id or exact name; omit to type in the primary device'),
     },
   },
+  scroll: {
+    description:
+      'Scroll a Pokefix browser viewport vertically. Use it to reach content below or above ' +
+      'the fold before taking a screenshot — the visible viewport is all a screenshot captures. ' +
+      'With no arguments scrolls down by ~80% of the viewport height. Pass to=top|bottom to jump ' +
+      'to the edges, deltaY in pixels to scroll a specific amount (negative goes up), or selector ' +
+      'to scroll a specific element to the center of the view. Defaults to the primary device.',
+    inputSchema: {
+      to: z.enum(['top', 'bottom']).optional().describe('Jump to the top or bottom of the page'),
+      deltaY: z
+        .number()
+        .optional()
+        .describe('Pixels to scroll; positive goes down, negative up (default ~80% of viewport)'),
+      selector: z
+        .string()
+        .optional()
+        .describe('CSS selector of an element to center in view (wins over to/deltaY)'),
+      device: z
+        .string()
+        .optional()
+        .describe('Optional device id or exact name; omit to scroll the primary device'),
+    },
+  },
   screenshot: {
     description:
       'Capture browser screenshots to evaluate website responsiveness across mobile, tablet, ' +

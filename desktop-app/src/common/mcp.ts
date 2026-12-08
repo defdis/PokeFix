@@ -23,8 +23,8 @@ export const MCP_SERVER_INSTRUCTIONS =
   'browser screen sizes. Start with get_app_state to inspect the current URL and viewports. ' +
   'Choose mobile, tablet, and desktop presets with list_devices and set_active_devices, ' +
   'open the website with navigate, then use screenshot to capture all active viewports in ' +
-  'one call. Use read_page to find selectors for click and type_text when testing menus, ' +
-  'links, and forms. Screenshots are labeled JPEGs of the visible viewport, not full-page ' +
+  'one call. Use scroll to reach content below the fold, and read_page to find selectors for ' +
+  'click and type_text when testing menus, links, and forms. Screenshots are labeled JPEGs of the visible viewport, not full-page ' +
   'captures, and are downscaled to at most 1000px wide. These are browser device previews, ' +
   'not physical-device tests.';
 

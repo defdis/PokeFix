@@ -267,3 +267,67 @@ export const typeText = async (
     pageTitle: targetContents.getTitle(),
   };
 };
+export interface ScrollResult {
+  deviceName: string;
+  url: string;
+  title: string;
+  scrollY: number;
+  maxScroll: number;
+  viewportHeight: number;
+  documentHeight: number;
+}
+
+const scrollScript = (payload: {to?: 'top' | 'bottom'; deltaY?: number; selector?: string}) => `
+(({to, deltaY, selector}) => {
+  if (selector) {
+    const el = document.querySelector(selector);
+    if (!el) return {error: 'No element matches the selector'};
+    el.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'auto'});
+  } else if (to === 'top') {
+    window.scrollTo(0, 0);
+  } else if (to === 'bottom') {
+    window.scrollTo(0, document.documentElement.scrollHeight);
+  } else {
+    const delta = typeof deltaY === 'number' ? deltaY : Math.round(window.innerHeight * 0.8);
+    window.scrollBy(0, delta);
+  }
+  const doc = document.documentElement;
+  return {
+    scrollY: Math.round(window.scrollY),
+    maxScroll: Math.max(0, doc.scrollHeight - window.innerHeight),
+    viewportHeight: window.innerHeight,
+    documentHeight: doc.scrollHeight,
+  };
+})(${JSON.stringify(payload)})
+`;
+
+export const scrollPage = async (
+  getMainWindow: GetMainWindow,
+  options: {to?: 'top' | 'bottom'; deltaY?: number; selector?: string; device?: string}
+): Promise<ScrollResult> => {
+  const {deviceName, targetContents} = await resolveTarget(getMainWindow, options.device);
+  const {to, deltaY, selector} = options;
+  const result = await executeInPage<{
+    error?: string;
+    scrollY: number;
+    maxScroll: number;
+    viewportHeight: number;
+    documentHeight: number;
+  }>(targetContents, scrollScript({to, deltaY, selector}));
+  if (result.error !== undefined) {
+    throw new Error(
+      `${result.error}: ${selector ?? ''}. Use the read_page tool to discover elements.`
+    );
+  }
+  // Let layout/paint settle so a follow-up screenshot catches the new position.
+  await sleep(150);
+  return {
+    deviceName,
+    url: targetContents.getURL(),
+    title: targetContents.getTitle(),
+    scrollY: result.scrollY,
+    maxScroll: result.maxScroll,
+    viewportHeight: result.viewportHeight,
+    documentHeight: result.documentHeight,
+  };
+};

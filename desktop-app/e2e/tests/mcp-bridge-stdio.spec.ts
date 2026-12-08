@@ -11,6 +11,7 @@ const EXPECTED_TOOLS = [
   'list_devices',
   'navigate',
   'read_page',
+  'scroll',
   'screenshot',
   'set_active_devices',
   'type_text',

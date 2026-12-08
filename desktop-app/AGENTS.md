@@ -16,7 +16,7 @@ Electron-десктоп-приложение Responsively 2.0.0-beta.0. Multi-vi
 - Dev: `yarn start` (electronmon, MCP-сервер поднимается на `127.0.0.1:12720` автоматически)
 - e2e: `yarn test:e2e` (playwright), unit: `yarn test` (vitest)
 - get_session_handoff (+ алиас get_work_status) — read-only снимок для старта сессии агента: URL/заголовок/layout/zoom, активные девайсы, непотреблённые метки (без consume), последние 10 страниц; markdown + JSON.
-- Manifest генерится `yarn build:mcp` → `release/app/dist/mcp/manifest.json` (12 тулзов с форком)
+- Manifest генерится `yarn build:mcp` → `release/app/dist/mcp/manifest.json` (13 тулзов с форком)
 - stdio-мост копируется в `<userData>/mcp/cli.js` при каждом старте (все ОС) — агенты ссылаются на этот стабильный путь; при отсутствии моста (dev) конфиги откатываются на `npx -y @responsively/mcp`
 - Drag&drop панелей: окно чата и бар аннотатора перетаскиваются за «шапку»/тело (pointer capture через полноэкранный shield; webview иначе съедает события); позиция — в localStorage (`baChatPos`, `baAnnotatorBarPos`), двойной клик по шапке/бару сбрасывает в место по умолчанию
 - Агент-чат: вложения — кнопка скрепки (до 8 файлов, ≤20 МБ) и регионные скриншоты из аннотатора (режим «рамка», drag-select → PNG base64); рендерер → IPC `AGENT_CHAT_SEND {attachments}` → `acp-chat.ts` строит блоки промпта: image/* → `image` (base64), мелкий текст (<256КБ) → embedded `resource`, остальное → tmp-файл + `resource_link` (file://, агент читает сам). Изображения в истории не хранятся (только имена в user-пузыре)

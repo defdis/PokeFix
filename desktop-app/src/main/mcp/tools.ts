@@ -13,7 +13,7 @@ import {
 } from '../../common/mcp';
 import {captureImage} from '../screenshot';
 import {GetMainWindow, sendBridgeCommand} from './bridge';
-import {clickElement, readPage, typeText} from './interactions';
+import {clickElement, readPage, scrollPage, typeText} from './interactions';
 import {toolDefs} from './toolDefs';
 import {buildHandoff} from './handoff';
 import {normalizeUrl} from './utils';
@@ -203,6 +203,14 @@ export const registerTools = (server: McpServer, getMainWindow: GetMainWindow) =
       }
     }
   );
+
+  server.registerTool('scroll', toolDefs.scroll, async ({to, deltaY, selector, device}) => {
+    try {
+      return textResult(await scrollPage(getMainWindow, {to, deltaY, selector, device}));
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
 
   server.registerTool('screenshot', toolDefs.screenshot, async ({device}) => {
     try {
