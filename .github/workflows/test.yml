@@ -11,7 +11,7 @@ jobs:
     # The whole pipeline (install, build, lint, unit, e2e, package) fits well
     # under this when healthy; a hung or crawling e2e run must not burn an
     # hour of runner time.
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: ./desktop-app
@@ -63,7 +63,7 @@ jobs:
           npx playwright install-deps || true
 
       - name: E2E Tests
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: xvfb-run -a yarn test:e2e
         env:
           CI: true

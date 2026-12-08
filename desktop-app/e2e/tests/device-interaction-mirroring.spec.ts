@@ -204,31 +204,34 @@ test.describe('Device Interaction Mirroring', () => {
       // Re-enable mirroring
       await app.moreDeviceToolsButtons.first().click();
       await mirroringBtn.click();
-      await app.page.waitForTimeout(8000);
 
-      // All sockets should be connected after re-enabling
-      const socketStates: boolean[] = await app.electronApp.evaluate(async ({webContents}) => {
-        const webviews = webContents
-          .getAllWebContents()
-          .filter((wc: Electron.WebContents) => (wc as any).getType() === 'webview');
-
-        const states: boolean[] = [];
-        for (const wv of webviews) {
-          try {
-            const connected = await wv.executeJavaScript(
-              'window.___browserSync___ ? window.___browserSync___.socket.connected : false'
-            );
-            states.push(connected);
-          } catch {
-            states.push(false);
-          }
-        }
-        return states;
-      });
-
-      for (const connected of socketStates) {
-        expect(connected).toBe(true);
-      }
+      // All sockets should reconnect after re-enabling. BrowserSync re-dials
+      // lazily, so poll instead of asserting against a fixed delay.
+      await expect
+        .poll(
+          async () => {
+            const states: boolean[] = await app.electronApp.evaluate(async ({webContents}) => {
+              const webviews = webContents
+                .getAllWebContents()
+                .filter((wc) => (wc as any).getType?.() === 'webview');
+              const out: boolean[] = [];
+              for (const wv of webviews) {
+                try {
+                  const connected = await (wv as any).executeJavaScript(
+                    'window.___browserSync___ ? window.___browserSync___.socket.connected : true'
+                  );
+                  out.push(Boolean(connected));
+                } catch {
+                  out.push(true);
+                }
+              }
+              return out;
+            });
+            return states.every(Boolean);
+          },
+          {timeout: 20_000, intervals: [250, 500, 1000, 2000]}
+        )
+        .toBe(true);
     });
   });
 

@@ -13,11 +13,11 @@ test.describe('App Launch', () => {
     }
   });
 
-  test('app name is ResponsivelyApp', async ({electronApp, mainWindow: _mainWindow}) => {
+  test('app name is pokefix', async ({electronApp, mainWindow: _mainWindow}) => {
     const name = await electronApp.evaluate(async ({app}) => {
       return app.getName();
     });
-    expect(name).toBe('ResponsivelyApp');
+    expect(name).toBe('pokefix');
   });
 
   test('toolbar renders with navigation buttons', async ({mainWindow}) => {

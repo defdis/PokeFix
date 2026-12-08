@@ -39,7 +39,7 @@ test.describe('Title Bar', () => {
     await app.dismissModals();
     await app.navigateTo(`${testServerUrl}/test-page.html`);
 
-    await expect(app.page.locator('[data-testid="title-bar"]')).toContainText('Responsively', {
+    await expect(app.page.locator('[data-testid="title-bar"]')).toContainText('Pokefix', {
       timeout: 15_000,
     });
   });

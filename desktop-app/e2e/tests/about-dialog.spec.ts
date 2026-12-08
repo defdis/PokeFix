@@ -6,8 +6,8 @@ test.describe('About Dialog', () => {
 
     await app.openAboutDialog();
 
-    // Check if the about dialog is visible — it shows "Responsively App" title
-    const aboutTitle = app.page.getByText('Responsively App');
+    // Check if the about dialog is visible — it shows the "Pokefix" title
+    const aboutTitle = app.page.getByText('Pokefix', {exact: true});
     await expect(aboutTitle.first()).toBeVisible({timeout: 5_000});
   });
 

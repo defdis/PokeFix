@@ -225,7 +225,7 @@ test.describe('Canvas mode', () => {
     if (process.platform === 'darwin') {
       const titleBar = app.page.locator('[data-testid="title-bar"]');
       await expect(titleBar).toBeVisible();
-      await expect(titleBar).toContainText('Responsively — 127.0.0.1');
+      await expect(titleBar).toContainText('Pokefix — 127.0.0.1');
     }
     await expect(app.page.locator('[data-testid="canvas-stage"]')).toBeVisible();
     await expect(app.page.locator('[data-testid="exit-present"]')).toBeVisible();
