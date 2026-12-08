@@ -66,7 +66,7 @@ const LocalServers = ({onPick}: Props) => {
   }, [open]);
 
   return (
-    <div ref={rootRef} className="contents">
+    <div ref={rootRef} className="relative">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
@@ -78,7 +78,7 @@ const LocalServers = ({onPick}: Props) => {
         <Icon icon="lucide:monitor" />
       </button>
       {open && (
-        <div className="absolute top-full right-2 z-50 mt-2 w-96 overflow-hidden rounded-xl border border-line bg-panel shadow-elevated">
+        <div className="absolute top-full right-0 z-50 mt-2 flex max-h-[min(32rem,calc(100vh-5rem))] w-96 max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-elevated">
           <div className="flex items-center justify-between border-b border-line-soft px-3 py-2">
             <p className="text-[11px] font-semibold tracking-wide text-muted uppercase">
               Локальные серверы
@@ -98,7 +98,7 @@ const LocalServers = ({onPick}: Props) => {
               />
             </button>
           </div>
-          <div className="max-h-80 overflow-y-auto p-1">
+          <div className="min-h-0 overflow-y-auto overscroll-contain p-1">
             {loading && servers === null && (
               <p className="px-3 py-4 text-center text-xs text-muted">Сканирую localhost…</p>
             )}
