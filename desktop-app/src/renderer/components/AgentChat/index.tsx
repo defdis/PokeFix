@@ -175,6 +175,14 @@ const AgentChat = () => {
   const [unread, setUnread] = useState(false);
   const unreadRef = useRef(false);
   const [pendingText, setPendingText] = useState<string | null>(null);
+  const [queue, setQueue] = useState<
+    Array<{
+      id: string;
+      text: string;
+      atts: Array<AgentChatAttachment & {id: string; preview: string | null}>;
+    }>
+  >([]);
+  const flushingRef = useRef(false);
   const [attachments, setAttachments] = useState<
     Array<AgentChatAttachment & {id: string; preview: string | null}>
   >([]);
@@ -507,10 +515,18 @@ const AgentChat = () => {
     setAttachments((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const sendText = async (rawText: string) => {
+  const sendText = async (
+    rawText: string,
+    atts: Array<AgentChatAttachment & {id: string; preview: string | null}> = []
+  ) => {
     const text = rawText.trim();
-    const atts = attachments;
-    if ((!text && atts.length === 0) || running || status !== 'ready') return;
+    if (!text && atts.length === 0) return;
+    if (running || status !== 'ready') {
+      // Agent is busy: queue instead of dropping the message. Flushed when the
+      // current turn completes (see the flush effect below).
+      setQueue((prev) => [...prev, {id: nextId(), text, atts}]);
+      return;
+    }
     const outgoing = atts.map(({name, mimeType, data}) => ({name, mimeType, data}));
     setItems((prev) => [
       ...prev,
@@ -521,7 +537,6 @@ const AgentChat = () => {
         files: atts.map((att) => att.name),
       },
     ]);
-    setAttachments([]);
     setRunning(true);
     stickToBottom.current = true;
     try {
@@ -547,8 +562,10 @@ const AgentChat = () => {
   const send = async () => {
     const text = input.trim();
     if (!text && attachments.length === 0) return;
+    const atts = attachments;
     setInput('');
-    await sendText(text);
+    setAttachments([]);
+    await sendText(text, atts);
   };
 
   // Flush a prompt pushed by the annotator plane once the session is up.
@@ -565,6 +582,19 @@ const AgentChat = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingText, status]);
 
+  // Flush one queued message once the agent is idle and ready again.
+  useEffect(() => {
+    if (flushingRef.current || running || status !== 'ready') return;
+    const next = queue[0];
+    if (!next) return;
+    flushingRef.current = true;
+    setQueue((prev) => prev.slice(1));
+    void sendText(next.text, next.atts).finally(() => {
+      flushingRef.current = false;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, status, queue]);
+
   const stop = () => {
     window.electron.ipcRenderer.invoke(IPC_MAIN_CHANNELS.AGENT_CHAT_CANCEL).catch(() => {
       setRunning(false);
@@ -579,6 +609,7 @@ const AgentChat = () => {
     setTokens(null);
     setPermission(null);
     setAttachments([]);
+    setQueue([]);
     setStatus('idle');
     void spawn(agentId);
   };
@@ -606,6 +637,7 @@ const AgentChat = () => {
     setItems([]);
     setTokens(null);
     setPermission(null);
+    setQueue([]);
     setStatus('idle');
     void spawn(id);
   };
@@ -776,6 +808,31 @@ const AgentChat = () => {
               <ChatMessage key={item.id} item={item} />
             ))}
 
+            {queue.map((queued) => (
+              <div key={queued.id} className="flex justify-end">
+                <div className="max-w-[82%] rounded-2xl rounded-br-md border border-dashed border-sky-500/40 bg-sky-500/10 px-3 py-2 text-[12px] leading-snug break-words text-sky-200/90">
+                  <span className="mr-1.5 rounded bg-sky-500/15 px-1 py-0.5 align-[1px] text-[9px] font-semibold tracking-wide text-sky-300 uppercase">
+                    В очереди
+                  </span>
+                  {queued.text}
+                  {queued.atts.length > 0 && (
+                    <span className="ml-1.5 text-[10px] text-sky-300/80">
+                      📎 {queued.atts.length}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setQueue((prev) => prev.filter((q) => q.id !== queued.id))}
+                    title="Убрать из очереди"
+                    aria-label="Убрать из очереди"
+                    className="ml-2 align-[-1px] text-sky-400/70 hover:text-sky-200"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            ))}
+
             {permission && (
               <div className="rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2">
                 <p className="mb-1.5 text-[11px] font-semibold break-all text-amber-300">
@@ -924,7 +981,11 @@ const AgentChat = () => {
               }}
               rows={1}
               placeholder={
-                status === 'ready' ? 'Спроси агента… (Enter — отправить)' : 'Подключение…'
+                running
+                  ? 'Агент занят — сообщение встанет в очередь…'
+                  : status === 'ready'
+                    ? 'Спроси агента… (Enter — отправить)'
+                    : 'Подключение…'
               }
               disabled={status !== 'ready'}
               className="max-h-36 min-h-[36px] flex-1 resize-none rounded-xl border border-white/10 bg-[#111a2e] px-3 py-2 text-[12px] leading-snug text-slate-100 placeholder-slate-500 outline-none focus:border-sky-500/50 disabled:opacity-50"
